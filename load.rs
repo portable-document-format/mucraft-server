@@ -4,6 +4,7 @@
 use super::form::{base, invalid, parameter, Form};
 use super::{late, size, Config, Fail, Server};
 use crate::formats::web::resolve;
+use crate::formats::web::script::{Ask, Reply};
 use crate::formats::xml::Element;
 use crate::js::regex::Regex;
 use crate::ops::File;
@@ -193,7 +194,7 @@ impl<'a> Files<'a> {
         Ok((html, at))
     }
 
-    /// Loads the sheets and pictures that a page names, many at a time.
+    /// Loads the sheets, scripts and pictures that a page names, many at a time.
     pub fn ahead(&self, html: &Element, path: &str) {
         fn walk(e: &Element, add: &mut dyn FnMut(&str)) {
             match e.tag() {
@@ -203,7 +204,7 @@ impl<'a> Files<'a> {
                     }
                 }
                 // Which picture of a set is taken comes out later.
-                "img" if e.attr("srcset").is_none() => {
+                "img" | "script" if e.attr("srcset").is_none() => {
                     if let Some(h) = e.attr("src") {
                         add(h);
                     }
@@ -254,6 +255,24 @@ impl<'a> Files<'a> {
             }
         }
         found.map(|f| f.data.to_vec())
+    }
+
+    /// What a script of the page asks for.
+    pub fn ask(&self, a: &Ask) -> Option<Reply> {
+        let Ok(url) = Url::parse(&a.url) else {
+            return self.get(&a.url).map(|body| Reply { status: 200, headers: Vec::new(), body, url: a.url.clone() });
+        };
+        let fault = match self.loader.fetch(&a.method, &url, &a.headers, &a.body) {
+            Ok(r) => {
+                if r.status >= 400 {
+                    self.faults.lock().unwrap_or_else(|e| e.into_inner()).push((url.to_string(), Fault::Status(r.status)));
+                }
+                return Some(Reply { status: r.status, headers: r.headers, body: r.body, url: r.url.to_string() });
+            }
+            Err(e) => Fault::Failed(e),
+        };
+        self.faults.lock().unwrap_or_else(|e| e.into_inner()).push((url.to_string(), fault));
+        None
     }
 
     /// Fails when what could not be loaded is among what must be, and notes

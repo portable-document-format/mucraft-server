@@ -4,7 +4,8 @@ use super::form::{field, invalid, time, Field, Form, Kind};
 use super::load::{address, Files};
 use super::{Fail, Server};
 use crate::codec::{jpeg, webp};
-use crate::formats::web::{open_page, WebDocument};
+use crate::formats::web::script::Rules;
+use crate::formats::web::{open_live, WebDocument};
 use crate::formats::{html, markdown, AnyDocument, Flow, PagedDocument};
 use crate::ops::{paper, select};
 use crate::output::raster::{encode, Colors, Format};
@@ -132,19 +133,22 @@ fn harmless(s: &str) -> String {
     out
 }
 
+/// What scripts can say, as far as it can fail a request.
+const CONSOLE: &[&str] = &["log", "debug", "info", "warning", "error", "assert"];
+
 /// How a page is laid out, as far as print and pictures share it.
 fn common(form: &Form, limit: f64) -> Result<Flow, Fail> {
     let mut flow = Flow::default();
     if let Some(t) = form.text("waitDelay").filter(|v| time(v).is_some_and(|t| t >= limit)) {
         return Err(Fail(400, format!("Invalid form data: form field 'waitDelay' is invalid (got '{t}', must be shorter than the API timeout of {limit}s: raise --api-timeout (API_TIMEOUT) or lower the delay)")));
     }
-    for n in ["waitForExpression", "waitForWindowStatus"] {
-        if form.text(n).is_some() {
-            return Err(Fail(400, format!("Invalid form data: form field '{n}' needs JavaScript, which this server does not run")));
-        }
+    let kinds = form.json("failOnConsoleMessageTypes").and_then(|l| Some(l.as_arr()?.iter().all(|k| k.as_str().is_some_and(|k| CONSOLE.contains(&k)))));
+    if let (Some(v), Some(false) | None) = (form.text("failOnConsoleMessageTypes"), kinds) {
+        return Err(Fail(400, invalid("failOnConsoleMessageTypes", v, &format!("a JSON list of {}", CONSOLE.join(", ")))));
     }
     match form.text("emulatedMediaType") {
-        None | Some("print") => {}
+        None => {}
+        Some("print") => flow.paper_scripts = true,
         Some("screen") => flow.screen = true,
         Some(v) => return Err(Fail(400, invalid("emulatedMediaType", v, "screen or print"))),
     }
@@ -155,8 +159,9 @@ fn common(form: &Form, limit: f64) -> Result<Flow, Fail> {
     Ok(flow)
 }
 
-/// Lays the page out, with what it names.
-fn open(s: &Server, form: &Form, page: Page, flow: &Flow, until: Instant) -> Result<WebDocument, Fail> {
+/// Lays the page out, with what it names, after its scripts have run in a
+/// window of this size.
+fn open(s: &Server, form: &Form, page: Page, flow: &Flow, window: (f32, f32), until: Instant) -> Result<WebDocument, Fail> {
     let files = Files::new(s, form, until)?;
     let (page, path, usual, flow) = match page {
         Page::Text(p) => (p, "index.html".to_string(), "index.html".to_string(), flow.clone()),
@@ -166,13 +171,41 @@ fn open(s: &Server, form: &Form, page: Page, flow: &Flow, until: Instant) -> Res
         }
     };
     let load = |name: &str| files.get(name);
-    let mut d = open_page(&page, &path, &load, &flow, &|html| files.ahead(html, &path));
+    let text = |n: &str| form.text(n).map(|t| t.to_string());
+    let rules = Rules {
+        view: window,
+        // Laying the page out takes some time after that, too.
+        until: until - until.saturating_duration_since(Instant::now()) / 10,
+        rest: form.text("waitDelay").and_then(time).unwrap_or(0.0),
+        idle: !form.flag("skipNetworkIdleEvent", true) || !form.flag("skipNetworkAlmostIdleEvent", true),
+        selector: text("waitForSelector"),
+        expression: text("waitForExpression"),
+        status: text("waitForWindowStatus"),
+    };
+    let (mut d, seen) = open_live(&page, &path, &load, &|a| files.ask(a), &flow, &rules, &|html| files.ahead(html, &path));
     files.check(s)?;
-    if let Some(w) = form.text("waitForSelector") {
-        let seen = if flow.pick == w { d.picked().is_some() } else { open_page(&page, &path, &load, &Flow { pick: w.to_string(), ..flow.clone() }, &|_| {}).picked().is_some() };
-        if !seen {
-            return Err(Fail(503, format!("The selector '{w}' (waitForSelector) did not become visible within the time limit. Increase it with --api-timeout (API_TIMEOUT), or check the selector.")));
-        }
+    let limit = "within the time limit. Increase it with --api-timeout (API_TIMEOUT), or check";
+    if let Some(w) = &seen.wrong {
+        let n = if rules.expression.is_some() && seen.missing != Some("selector") { "waitForExpression" } else { "waitForSelector" };
+        return Err(Fail(400, format!("Invalid form data: form field '{n}' is invalid (got '{}': {})", form.text(n).unwrap_or(""), w.lines().next().unwrap_or(""))));
+    }
+    match seen.missing {
+        Some("selector") => return Err(Fail(503, format!("The selector '{}' (waitForSelector) did not become visible {limit} the selector.", form.text("waitForSelector").unwrap_or("")))),
+        Some("expression") => return Err(Fail(503, format!("The expression '{}' (waitForExpression) did not become true {limit} the expression.", form.text("waitForExpression").unwrap_or("")))),
+        Some(_) => return Err(Fail(503, format!("window.status did not become '{}' (waitForWindowStatus) {limit} the page.", form.text("waitForWindowStatus").unwrap_or("")))),
+        None => {}
+    }
+    if form.flag("failOnConsoleExceptions", false) && !seen.failures.is_empty() {
+        return Err(Fail(409, format!("The scripts of the page failed: {}", seen.failures.join("; "))));
+    }
+    let kinds = form.json("failOnConsoleMessageTypes");
+    let counts = |k: &str| kinds.as_ref().and_then(|l| l.as_arr()).is_some_and(|l| l.iter().any(|v| v.as_str() == Some(k)));
+    let told: Vec<String> = seen.console.iter().filter(|m| counts(&m.0)).map(|m| format!("{}: {}", m.0, m.1)).collect();
+    if !told.is_empty() {
+        return Err(Fail(409, format!("The page wrote to the console: {}", told.join("; "))));
+    }
+    if !seen.failures.is_empty() {
+        s.log("warn", "scripts of the page failed", &[("failures", seen.failures.join("; ").into())]);
     }
     if d.info.title.is_empty() {
         d.info.title = usual;
@@ -225,7 +258,7 @@ pub fn print(s: &Arc<Server>, form: &Form, from: From, until: Instant) -> Result
     if form.flag("nativeTaggedPdf", false) {
         s.log("warn", "nativeTaggedPdf is not available: the file has no tags", &[]);
     }
-    let doc = open(s, form, page, &flow, until)?;
+    let doc = open(s, form, page, &flow, (800.0, 600.0), until)?;
     let pages = some_pages(form, doc.page_count())?;
     let mut out = Vec::new();
     crate::output::write_pdf(&AnyDocument::Other(Box::new(doc)), &pages, &mut out).map_err(|e| Fail(500, e.to_string()))?;
@@ -265,7 +298,7 @@ pub fn picture(s: &Arc<Server>, form: &Form, from: From, until: Instant) -> Resu
     let whole = !form.flag("clip", false) || selector.is_some();
     flow.one_page = whole.then_some(h * 0.75);
     flow.pick = selector.unwrap_or("").to_string();
-    let doc = open(s, form, page, &flow, until)?;
+    let doc = open(s, form, page, &flow, (w, h), until)?;
     let spot = match selector {
         None => None,
         Some(v) => Some(doc.picked().ok_or_else(|| Fail(400, format!("Invalid form data: form field 'selector' is invalid: nothing that is visible matches '{v}'")))?.1),

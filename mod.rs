@@ -679,13 +679,25 @@ mod tests {
         assert!(crate::text::extract_text(&d.page(1).unwrap()).trim_end().ends_with('2'));
         let d = pdf(&post(&s, html, &[("paperSize", "a5"), ("landscape", "true"), ("nativeBookmarks", "true"), ("nativePages", "2"), ("marginTop", "1cm")], files));
         assert_eq!((d.page_count(), d.page(0).unwrap().size().0.round(), d.catalog().contains(b"Outlines")), (1, 595.0, true));
-        for (k, v, want) in [("paperSize", "A9", "form field 'paperSize' is invalid (got 'A9', want A0"), ("landscape", "foo", "(got 'foo', want true or false)"), ("scale", "3", "0.1 to 2"), ("nativePages", "9", "past the last page"), ("nope", "1", "'nope' is unknown"), ("stages", "[{\"op\":\"x\"}]", "form field 'stages' is invalid: stage 0"), ("waitForExpression", "true", "JavaScript")] {
+        for (k, v, want) in [("paperSize", "A9", "form field 'paperSize' is invalid (got 'A9', want A0"), ("landscape", "foo", "(got 'foo', want true or false)"), ("scale", "3", "0.1 to 2"), ("nativePages", "9", "past the last page"), ("nope", "1", "'nope' is unknown"), ("stages", "[{\"op\":\"x\"}]", "form field 'stages' is invalid: stage 0"), ("waitForExpression", "a b", "form field 'waitForExpression' is invalid (got 'a b': SyntaxError"), ("failOnConsoleMessageTypes", "[\"x\"]", "a JSON list of log")] {
             let r = post(&s, html, &[(k, v)], files);
             assert!(r.status == 400 && text(&r).contains(want), "{k}: {} {}", r.status, text(&r));
         }
         assert_eq!(post(&s, html, &[("failOnResourceLoadingFailed", "true")], &files[..1]).status, 409);
         assert_eq!(post(&s, html, &[("waitForSelector", "#never")], files).status, 503);
         assert_eq!(post(&s, html, &[], &files[1..]).status, 400);
+        // Its scripts.
+        let page = b"<p id=p></p><script>setTimeout(async () => { p.textContent = 'made ' + (await (await fetch('n.txt')).text()); window.ready = true; console.error('odd'); no() }, 4000)</script>";
+        let made: &[(&str, &[u8])] = &[("index.html", page), ("n.txt", b"later")];
+        for (k, v, status, want) in [("landscape", "true", 200, ""), ("waitDelay", "5s", 200, "made later"), ("waitForExpression", "window.ready", 200, "made later"), ("waitForExpression", "window.never", 503, "waitForExpression"), ("waitForWindowStatus", "x", 503, "waitForWindowStatus")] {
+            let r = post(&s, html, &[(k, v)], made);
+            let t = if status == 200 { crate::text::extract_text(&pdf(&r).page(0).unwrap()) } else { text(&r) };
+            assert!(r.status == status && (if want.is_empty() { t.trim().is_empty() } else { t.contains(want) }), "{k}: {} {t}", r.status);
+        }
+        for (k, v, want) in [("failOnConsoleExceptions", "true", "ReferenceError: no is not defined"), ("failOnConsoleMessageTypes", "[\"error\"]", "error: odd")] {
+            let r = post(&s, html, &[("waitDelay", "5s"), (k, v)], made);
+            assert!(r.status == 409 && text(&r).contains(want), "{k}: {} {}", r.status, text(&r));
+        }
         // Stages after it, with a file that they name.
         let stages = r#"[{"op":"stamp-pdf","source":"s.pdf"},{"op":"select","pages":"1"}]"#;
         let mut more = files.to_vec();
