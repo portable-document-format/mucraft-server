@@ -2,8 +2,10 @@
 
 use super::form::{field, invalid, Field, Form, Kind};
 use super::{Fail, Server};
-use crate::formats::{AnyDocument, Flow};
+use crate::formats::office::locale;
+use crate::formats::{AnyDocument, FieldKind, Flow, PagedDocument};
 use crate::ops::{self, paper, File, Stage};
+use crate::util::json::Json;
 use crate::pdf::document::Document;
 use crate::pdf::edit::Edit;
 use crate::pdf::lossy::{self, Loss, Usage};
@@ -101,8 +103,14 @@ fn flow(form: &Form) -> Result<Flow, Fail> {
         _ => return Err(Fail(400, "Invalid form data: set both 'paperWidth' and 'paperHeight', or 'paperSize'".into())),
     };
     let wide = form.flag("landscape", false);
+    let locale = form.text("locale").unwrap_or("");
+    if !locale.is_empty() && !locale::is_tag(locale) {
+        return Err(Fail(400, invalid("locale", locale, "a tag such as en-AU or de-DE")));
+    }
     Ok(Flow {
         size: size.map(|(w, h)| if wide { (w.max(h), w.min(h)) } else { (w, h) }),
+        sheet: size,
+        motion: form.flag("useTransitionEffects", true),
         landscape: wide,
         no_outline: !form.flag("nativeBookmarks", true),
         password: form.text("password").unwrap_or("").to_string(),
@@ -112,6 +120,12 @@ fn flow(form: &Form) -> Result<Flow, Fail> {
         notes: form.flag("exportNotesPages", false),
         only_notes: form.flag("exportNotesPages", false) && form.flag("exportOnlyNotesPages", false),
         comments: form.flag("exportNotes", false),
+        margin_comments: form.flag("exportNotesInMargin", false),
+        fields: form.flag("exportFormFields", true),
+        places: form.flag("exportBookmarksToPdfDestination", false),
+        indexes: form.flag("updateIndexes", true),
+        no_blank: form.flag("skipEmptyPages", false),
+        locale: locale.into(),
         ..Flow::default()
     })
 }
@@ -160,6 +174,9 @@ fn one(s: &Arc<Server>, form: &Form, f: &File, flow: &Flow, after: &[Stage]) -> 
     let pages = super::web::some_pages(form, doc.page_count())?;
     let mut out = Vec::new();
     crate::output::write_pdf(&doc, &pages, &mut out).map_err(|e| bad(e.to_string()))?;
+    if let AnyDocument::Other(d) = &doc {
+        out = fields(d.as_ref(), &pages, form.flag("allowDuplicateFieldNames", false), out).map_err(bad)?;
+    }
     let name = format!("{}.pdf", f.name);
     out = dressed(form, f, out).map_err(bad)?;
     let mut made = File::new(name, out);
@@ -167,6 +184,98 @@ fn one(s: &Arc<Server>, form: &Form, f: &File, flow: &Flow, after: &[Stage]) -> 
         made = ops::run(after, &[made]).map_err(bad)?.remove(0);
     }
     Ok(made)
+}
+
+/// Puts the form fields that the document has into the file.
+fn fields(doc: &dyn PagedDocument, pages: &[usize], same: bool, data: Vec<u8>) -> Result<Vec<u8>, String> {
+    let mut list = Vec::new();
+    // Names by which fields go into the file, and those that they have.
+    let mut names: Vec<(String, String)> = Vec::new();
+    for (i, &p) in pages.iter().enumerate() {
+        let h = doc.page_size(p).1;
+        for f in doc.fields(p) {
+            let own = Some(f.name.trim().replace('.', "_")).filter(|n| !n.is_empty()).unwrap_or_else(|| format!("Field {}", names.len() + 1));
+            let name = (1..).map(|n| if n == 1 { own.clone() } else { format!("{own} {n}") }).find(|n| names.iter().all(|k| k.0 != *n)).unwrap_or_default();
+            names.push((name.clone(), own));
+            let mut o = Json::Obj(Vec::new());
+            let kind = match f.kind {
+                FieldKind::Text { .. } => "text",
+                FieldKind::Check => "checkbox",
+                FieldKind::Choice { .. } if f.options.is_empty() => "text",
+                FieldKind::Choice { .. } => "combo",
+            };
+            o.set("name", Json::Str(name));
+            o.set("type", kind.into());
+            o.set("page", Json::Num((i + 1) as f64));
+            for (k, v) in [("x", f.rect.x0), ("y", h - f.rect.y1), ("width", f.rect.width()), ("height", f.rect.height()), ("fontSize", f.size)] {
+                o.set(k, Json::Num((v as f64 * 100.0).round() / 100.0));
+            }
+            if !f.value.is_empty() {
+                o.set("value", Json::Str(f.value));
+            }
+            if kind == "combo" {
+                o.set("options", Json::Arr(f.options.into_iter().map(Json::Str).collect()));
+                o.set("editable", Json::Bool(f.kind == FieldKind::Choice { edit: true }));
+            }
+            if !f.hint.is_empty() {
+                o.set("tooltip", Json::Str(f.hint));
+            }
+            if let Some(m) = f.most.filter(|_| kind == "text") {
+                o.set("maxLength", Json::Num(m as f64));
+            }
+            o.set("multiline", Json::Bool(f.kind == FieldKind::Text { lines: true }));
+            o.set("border", Json::Bool(kind == "checkbox"));
+            list.push(o);
+        }
+    }
+    if list.is_empty() {
+        return Ok(data);
+    }
+    let made = ops::run(&[Stage::new("add-field").with("fields", Json::Arr(list))], &[File::new("made.pdf", data)])?.remove(0).data;
+    if !same || names.iter().all(|n| n.0 == n.1) {
+        return Ok(made.to_vec());
+    }
+    // Fields of one name are one field that is in several places.
+    let doc = Document::from_shared(made).map_err(|e| e.to_string())?;
+    let mut e = Edit::new(&doc);
+    let mut catalog = e.catalog();
+    let (at, mut form) = e.sub(&catalog, b"AcroForm");
+    let all: Vec<_> = e.resolve(form.get(b"Fields").unwrap_or(&Object::Null)).as_array().into_iter().flatten().filter_map(|o| o.as_ref()).collect();
+    let mut roots: Vec<(String, Object, Vec<Object>)> = Vec::new();
+    for ((_, own), r) in names.iter().zip(all) {
+        let mut d = e.dict(r);
+        let i = match roots.iter().position(|k| k.0 == *own) {
+            Some(i) => i,
+            None => {
+                let mut top = Dict::new();
+                for k in [&b"FT"[..], b"Ff", b"V", b"DV", b"DA", b"Opt", b"MaxLen", b"T"] {
+                    if let Some(v) = d.get(k) {
+                        top.set(k, v.clone());
+                    }
+                }
+                roots.push((own.clone(), Object::Ref(e.add(Object::from(top))), Vec::new()));
+                roots.len() - 1
+            }
+        };
+        for k in [&b"FT"[..], b"Ff", b"V", b"DV", b"T"] {
+            d.remove(k);
+        }
+        d.set(b"Parent", roots[i].1.clone());
+        roots[i].2.push(Object::Ref(r));
+        e.set(r, Object::from(d));
+    }
+    for (_, r, kids) in &roots {
+        if let Some(r) = r.as_ref() {
+            let mut d = e.dict(r);
+            d.set(b"Kids", Object::from(kids.clone()));
+            e.set(r, Object::from(d));
+        }
+    }
+    form.set(b"Fields", Object::from(roots.into_iter().map(|r| r.1).collect::<Vec<_>>()));
+    e.put(&mut catalog, b"AcroForm", at, form);
+    let root = e.root();
+    e.set(root, Object::from(catalog));
+    e.rewrite(Default::default()).map(|v| v.into_vec()).map_err(|e| e.to_string())
 }
 
 /// Images, the original, and how a viewer shows the file.
@@ -184,6 +293,9 @@ fn dressed(form: &Form, f: &File, data: Vec<u8>) -> Result<Vec<u8>, String> {
         let dpi = if fewer { form.number("nativeMaxImageResolution").unwrap_or(300.0) as f32 } else { f32::INFINITY };
         lossy::images(&mut e, &Usage::of(&doc), &Loss { dpi, quality: if lossless { 100 } else { quality.unwrap_or(90.0) as u8 } });
     }
+    if form.flag("convertOooTargetToPdfTarget", false) {
+        targets(&doc, &mut e);
+    }
     viewer(form, &doc, &mut e)?;
     let out = e.rewrite(crate::pdf::writer::WriteOptions { object_streams: true, ..Default::default() }).map_err(|e| e.to_string())?.into_vec();
     if !attach {
@@ -192,6 +304,24 @@ fn dressed(form: &Form, f: &File, data: Vec<u8>) -> Result<Vec<u8>, String> {
     let own = File::new(f.name.clone(), f.data.clone());
     let stage = Stage::new("attach").with("file", f.name.as_str()).with("relationship", "Source");
     Ok(ops::run(&[stage], &[File::new("made.pdf", out), own])?.remove(0).data.to_vec())
+}
+
+/// Links to documents of OpenDocument lead to PDF files of the same name.
+fn targets(doc: &Document, e: &mut Edit) {
+    for p in 0..doc.page_count() {
+        let Ok(page) = doc.page_node(p) else { continue };
+        let list = e.resolve(page.dict.get(b"Annots").unwrap_or(&Object::Null)).as_array().map(|a| a.to_vec()).unwrap_or_default();
+        for r in list.iter().filter_map(|o| o.as_ref()) {
+            let mut d = e.dict(r);
+            let Some(mut a) = d.get(b"A").and_then(|a| e.resolve(a).as_dict().cloned()) else { continue };
+            let Some(u) = a.get(b"URI").and_then(|u| u.as_string()).map(|u| String::from_utf8_lossy(u).into_owned()) else { continue };
+            let (path, rest) = u.split_at(u.find(['#', '?']).unwrap_or(u.len()));
+            let Some(stem) = [".odt", ".ods", ".odp", ".odg"].iter().find_map(|x| path.len().checked_sub(4).filter(|n| path.is_char_boundary(*n) && path[*n..].eq_ignore_ascii_case(x)).map(|n| &path[..n])) else { continue };
+            a.set(b"URI", Object::string(format!("{stem}.pdf{rest}").as_bytes()));
+            d.set(b"A", Object::from(a));
+            e.set(r, Object::from(d));
+        }
+    }
 }
 
 fn viewer(form: &Form, doc: &Document, e: &mut Edit) -> Result<(), String> {
