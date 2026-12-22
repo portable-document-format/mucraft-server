@@ -25,7 +25,7 @@ pub fn yaml(s: &Server) -> String {
     }
     let mut post = |path: &str, what: &str, fields: Vec<(String, &'static str, String, bool)>, kinds: &[&str]| {
         o += &format!("  {path}:\n    post:\n      summary: {}\n      requestBody:\n        required: true\n        content:\n          multipart/form-data:\n            schema:\n              type: object\n", q(what));
-        let needed: Vec<&str> = std::iter::once("files").chain(fields.iter().filter(|f| f.3).map(|f| f.0.as_str())).collect();
+        let needed: Vec<&str> = Some("files").into_iter().filter(|_| !path.ends_with("/url")).chain(fields.iter().filter(|f| f.3).map(|f| f.0.as_str())).collect();
         o += &format!("              required: [{}]\n              properties:\n", needed.join(", "));
         o += "                files:\n                  type: array\n                  items: { type: string, format: binary }\n                archives:\n                  type: array\n                  description: ZIP files whose entries count as files\n                  items: { type: string, format: binary }\n";
         for (name, kind, help, _) in &fields {
@@ -56,9 +56,14 @@ pub fn yaml(s: &Server) -> String {
     let pdf = ["application/pdf", "application/zip"];
     let images = ["image/png", "image/jpeg", "image/webp"];
     if !s.config.on("chromium-disable-routes") {
-        for (kind, what) in [("html", "HTML"), ("markdown", "Markdown in a page of HTML")] {
-            post(&format!("/forms/chromium/convert/{kind}"), &format!("{what} as PDF"), of(&[routes::COMMON, routes::STAGES, web::PRINT, web::PAGE]), &pdf);
-            post(&format!("/forms/chromium/screenshot/{kind}"), &format!("{what} as an image"), of(&[routes::COMMON, web::PICTURE, web::PAGE]), &images);
+        for (kind, from, what) in routes::WEB {
+            let own = |lists: &[&[Field]]| {
+                let mut f = of(&[&[routes::own(from)], lists].concat());
+                f.iter_mut().for_each(|f| f.3 = f.0 == "url");
+                f
+            };
+            post(&format!("/forms/chromium/convert/{kind}"), &format!("{what} as PDF"), own(&[routes::COMMON, routes::STAGES, web::PRINT, web::PAGE]), &pdf);
+            post(&format!("/forms/chromium/screenshot/{kind}"), &format!("{what} as an image"), own(&[routes::COMMON, web::PICTURE, web::PAGE]), &images);
         }
     }
     if !s.config.on("libreoffice-disable-routes") {

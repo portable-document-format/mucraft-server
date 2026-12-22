@@ -3,11 +3,13 @@
 
 pub mod form;
 pub mod http;
+mod load;
 mod office;
 mod openapi;
 mod routes;
 mod web;
 
+use crate::js::regex::Regex;
 use crate::util::json::Json;
 use http::{Bad, Request, Response};
 use std::collections::BTreeMap;
@@ -26,9 +28,21 @@ pub const FLAGS: &[(&str, &str, &str)] = &[
     ("api-body-limit", "", "how large a request may be, as 100MB (without a limit 2GB)"),
     ("api-correlation-id-header", "Gotenberg-Trace", "the header that names a request"),
     ("api-enable-debug-route", "false", "answer /debug"),
+    ("api-disable-download-from", "false", "without the field downloadFrom"),
+    ("api-download-from-allow-list", "", "as chromium-allow-list, for downloadFrom"),
+    ("api-download-from-deny-list", "", "as chromium-deny-list"),
+    ("api-download-from-deny-private-ips", "false", "nothing from private networks"),
+    ("api-download-from-deny-public-ips", "false", "nothing from the internet"),
+    ("api-download-from-max-concurrency", "10", "how many files at a time (0: all)"),
+    ("api-download-from-max-entries", "0", "how many files for a request (0: any number)"),
+    ("api-download-from-max-retry", "4", "how often a download is tried again"),
     ("chromium-max-concurrency", "", "how many web pages at a time (one for each core)"),
     ("chromium-max-queue-size", "0", "how many may wait (0: any number)"),
     ("chromium-disable-routes", "false", "without the routes for web pages"),
+    ("chromium-allow-list", "", "web pages load only what one of these regular expressions matches"),
+    ("chromium-deny-list", "", "web pages do not load what one of these matches"),
+    ("chromium-deny-private-ips", "false", "web pages load nothing from private networks"),
+    ("chromium-deny-public-ips", "false", "web pages load nothing from the internet"),
     ("libreoffice-max-concurrency", "", "how many office documents at a time (one for each core)"),
     ("libreoffice-max-queue-size", "0", "how many may wait (0: any number)"),
     ("libreoffice-disable-routes", "false", "without the route for office documents"),
@@ -36,6 +50,10 @@ pub const FLAGS: &[(&str, &str, &str)] = &[
     ("pdf-max-queue-size", "0", "how many may wait (0: any number)"),
     ("pdf-disable-routes", "false", "without the routes for PDF files"),
     ("pdf-disable-stages", "false", "without stages after a conversion"),
+    ("pdf-allow-list", "", "as chromium-allow-list, for the time-stamp authorities of signatures"),
+    ("pdf-deny-list", "", "as chromium-deny-list"),
+    ("pdf-deny-private-ips", "false", "none in private networks"),
+    ("pdf-deny-public-ips", "false", "none on the internet"),
     ("gotenberg-graceful-shutdown-duration", "30s", "how long requests may go on after a signal to end"),
     ("log-level", "info", "error, warn, info or debug"),
     ("log-format", "auto", "auto, json, gcp or text"),
@@ -62,6 +80,7 @@ impl Config {
                 c.0.insert(name, v);
             }
         }
+        let mut given_before = std::collections::BTreeSet::new();
         let mut it = args.iter().peekable();
         while let Some(a) = it.next() {
             let given = a.strip_prefix("--").ok_or_else(|| format!("{a} is no setting; see mucraft serve --help"))?;
@@ -76,6 +95,9 @@ impl Config {
                 },
                 None => it.next().cloned().ok_or_else(|| format!("--{name} needs a value"))?,
             };
+            // A list that is given again gets longer.
+            let first = given_before.insert(f.0);
+            let value = if first || !f.0.ends_with("-list") { value } else { format!("{},{value}", c.get(f.0)) };
             c.0.insert(f.0, value);
         }
         c.check()?;
@@ -92,8 +114,13 @@ impl Config {
                 "api-body-limit" if !v.is_empty() && size(v).is_none() => return bad(n, "a size such as 100MB"),
                 "log-level" if !["error", "warn", "info", "debug"].contains(&v) => return bad(n, "error, warn, info or debug"),
                 "log-format" if !["auto", "json", "gcp", "text"].contains(&v) => return bad(n, "auto, json, gcp or text"),
-                _ if n.ends_with("-concurrency") && !v.is_empty() && v.parse::<usize>().is_ok_and(|n| n == 0) => return bad(n, "at least 1"),
-                _ if (n.ends_with("-concurrency") && !v.is_empty() || n.ends_with("-size")) && v.parse::<usize>().is_err() => return bad(n, "a number"),
+                _ if n.ends_with("-max-concurrency") && !n.starts_with("api") && !v.is_empty() && v.parse::<usize>().is_ok_and(|n| n == 0) => return bad(n, "at least 1"),
+                _ if n.ends_with("-list") => {
+                    if let Some(e) = self.list(n).iter().find_map(|r| Regex::new(r, "").err()) {
+                        return Err(format!("--{n} must be regular expressions: {e}"));
+                    }
+                }
+                _ if (n.ends_with("-concurrency") && !v.is_empty() || n.ends_with("-size") || n.ends_with("-entries") || n.ends_with("-retry")) && v.parse::<usize>().is_err() => return bad(n, "a number"),
                 _ if matches!(*usual, "true" | "false") && !matches!(v, "true" | "false") => return bad(n, "true or false"),
                 _ => {}
             }
@@ -111,6 +138,24 @@ impl Config {
 
     fn on(&self, name: &str) -> bool {
         self.get(name) == "true"
+    }
+
+    /// Values with commas between them; one with a comma stands in quotes.
+    fn list(&self, name: &str) -> Vec<String> {
+        let mut out = vec![String::new()];
+        let mut quoted = false;
+        let mut c = self.get(name).chars().peekable();
+        while let Some(x) = c.next() {
+            let last = out.last_mut().expect("it starts with one");
+            match x {
+                '"' if quoted && c.peek() == Some(&'"') => last.extend(c.next()),
+                '"' if quoted || last.is_empty() => quoted = !quoted,
+                ',' if !quoted => out.push(String::new()),
+                x => last.push(x),
+            }
+        }
+        out.retain(|v| !v.is_empty());
+        out
     }
 
     fn seconds(&self, name: &str) -> f64 {
@@ -606,6 +651,150 @@ mod tests {
         assert_eq!(size(post(&s, shot, &[("selector", "img")], files)), (10, 10));
         assert!(post(&s, shot, &[("format", "jpeg")], files).body.starts_with(&[0xFF, 0xD8]) && post(&s, shot, &[("format", "webp")], files).body.starts_with(b"RIFF"));
         assert_eq!(post(&s, shot, &[("selector", ".none")], files).status, 400);
+    }
+
+    /// A small site: what it answers to a path, and the requests it got.
+    fn site(answer: fn(&Request) -> Response) -> (String, Arc<Mutex<Vec<Request>>>) {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let at = format!("http://{}", l.local_addr().unwrap());
+        let got: Arc<Mutex<Vec<Request>>> = Arc::default();
+        let log = got.clone();
+        std::thread::spawn(move || {
+            for c in l.incoming() {
+                let (c, log) = (c.unwrap(), log.clone());
+                std::thread::spawn(move || {
+                    let mut r = BufReader::new(&c);
+                    while let Ok(q) = http::read(&mut r, 1 << 30, &mut || Ok(())) {
+                        let a = answer(&q);
+                        log.lock().unwrap().push(q);
+                        a.write(&mut &c, true, false).unwrap();
+                    }
+                });
+            }
+        });
+        (at, got)
+    }
+
+    fn shop(q: &Request) -> Response {
+        let html = "text/html; charset=windows-1251";
+        match q.path.as_str() {
+            "/page" => Response::new(302, "text/plain", "").with("Location", "/dir/page.html?x=1").with("Set-Cookie", "seen=1; Path=/"),
+            "/dir/page.html" => Response::new(200, html, b"<title>\xD1\xE0\xE9\xF2</title><link rel=stylesheet href=/s.css?v=2><p>\xCF\xF0\xE8\xE2\xE5\xF2</p><img src=../p.svg><img src=gone.png><a href=next.html>on</a><a href='#p2'>here</a><h2 id=p2>two</h2>".to_vec()),
+            "/s.css" => Response::new(200, "text/css", "@import 'more/t.css'; h2 { break-before: page }"),
+            "/more/t.css" => Response::new(200, "text/css", "h2 { background: url(u.svg) }"),
+            "/p.svg" | "/more/u.svg" => Response::new(200, "image/svg+xml", "<svg xmlns='http://www.w3.org/2000/svg' width='10' height='10'><rect width='10' height='10' fill='blue'/></svg>"),
+            "/plain" => Response::new(200, "text/plain", "a <b> c"),
+            "/zip" => Response::new(200, "application/zip", "PK"),
+            "/named" => Response::new(200, "application/x", "from a site").with("Content-Disposition", "attachment; filename=\"dir/named.txt\""),
+            "/files/b.txt" => Response::new(200, "text/plain", "by its path"),
+            "/500" => Response::text(500, "broken"),
+            _ => Response::text(404, "none"),
+        }
+    }
+
+    #[test]
+    fn pages_at_addresses() {
+        let s = server(&["--api-timeout", "5s"]);
+        let (at, got) = site(shop);
+        let url = |p: &str| format!("{at}{p}");
+        let print = "/forms/chromium/convert/url";
+        let page = url("/page");
+        let r = post(&s, print, &[("url", &page), ("cookies", r#"[{"name":"a","value":"b","domain":"127.0.0.1"},{"name":"c","value":"d","domain":"other.example"}]"#), ("extraHttpHeaders", r#"{"X-All":"1","X-Css":"2;scope=\\.css(\\?|$)"}"#), ("userAgent", "me")], &[("footer.html", b"<p class=url style='font-size: 9px'></p>")]);
+        let d = pdf(&r);
+        let text = |n: usize| crate::text::extract_text(&d.page(n).unwrap());
+        assert_eq!((d.page_count(), ops_title(&d).as_str()), (2, "Сайт"));
+        assert!(text(0).contains("Привет") && text(1).contains("two") && text(1).contains(&url("/dir/page.html?x=1")), "{}", text(1));
+        let first = d.page(0).unwrap();
+        let links: Vec<String> = d.dict_get(first.dict(), b"Annots").as_array().unwrap().iter().map(|a| format!("{:?}", d.resolve(a))).collect();
+        assert!(links.len() == 2 && links[0].contains("next.html") && links[1].contains("Dest"), "{links:?}");
+        {
+            let got = got.lock().unwrap();
+            let one = |p: &str| {
+                let all: Vec<&Request> = got.iter().filter(|q| q.path == p).collect();
+                assert_eq!(all.len(), 1, "{p} is loaded once");
+                all[0]
+            };
+            assert_eq!((one("/page").header("Cookie"), one("/s.css").header("Cookie"), one("/s.css").query.as_str()), (Some("a=b"), Some("a=b; seen=1"), "v=2"));
+            assert_eq!((one("/more/t.css").header("X-Css"), one("/p.svg").header("X-Css"), one("/p.svg").header("x-all")), (Some("2"), None, Some("1")));
+            assert_eq!((one("/more/u.svg").header("User-Agent"), one("/dir/gone.png").method.as_str()), (Some("me"), "GET"));
+        }
+        let shot = post(&s, "/forms/chromium/screenshot/url", &[("url", &url("/p.svg")), ("width", "20"), ("height", "20"), ("clip", "true")], &[]);
+        let p = crate::codec::png::decode_png(&shot.body).unwrap();
+        assert_eq!((p.width, p.height), (20, 20));
+        assert!(crate::text::extract_text(&pdf(&post(&s, print, &[("url", &url("/plain"))], &[])).page(0).unwrap()).contains("a <b> c"));
+        // Files of the form next to those of a site.
+        let html = format!("<link rel=stylesheet href='{at}/s.css'><img src=x.svg><h2>one</h2><h2>two</h2>");
+        assert_eq!(pdf(&post(&s, "/forms/chromium/convert/html", &[], &[("index.html", html.as_bytes())])).page_count(), 3);
+
+        let nobody = format!("[\"{}\"]", at.rsplit_once(':').unwrap().0.trim_start_matches("http://"));
+        for (path, fields, status, want) in [
+            ("", &[][..], 400, "form field 'url' is required"),
+            ("file:///etc/passwd", &[], 400, "'url' is invalid (got 'file:///etc/passwd', want an absolute URL with an http or https scheme and a host, such as https://example.com)"),
+            ("http://nope.invalid/", &[], 400, "form field 'url' is invalid: the host 'nope.invalid' does not resolve"),
+            ("http://127.0.0.1:1/", &[], 400, "the connection was refused"),
+            ("/zip", &[], 400, "it is no web page but application/zip"),
+            ("/none", &[], 409, "Invalid HTTP status code from the main page: 404 Not Found"),
+            ("/none", &[("failOnHttpStatusCodes", "[500]")], 200, ""),
+            ("/500", &[("failOnHttpStatusCodes", "[599]")], 409, "500 Internal Server Error"),
+            ("/page", &[("failOnHttpStatusCodes", "[1]")], 400, "want a JSON list of statuses"),
+            ("/page", &[("failOnResourceHttpStatusCodes", "[499]")], 409, "from resources: http://127.0.0.1"),
+            ("/page", &[("failOnResourceHttpStatusCodes", "[499]"), ("ignoreResourceHttpStatusDomains", &nobody)], 200, ""),
+            ("/page", &[("failOnResourceLoadingFailed", "true")], 200, ""),
+            ("/page", &[("cookies", "[{\"name\":\"a\"}]")], 400, "cookie 0: \"value\" is required"),
+            ("/page", &[("extraHttpHeaders", "{\"a\":\"b;scope=(\"}")], 400, "the scope of 'a'"),
+        ] {
+            let u = if path.starts_with('/') { url(path) } else { path.to_string() };
+            let r = post(&s, print, &[&[("url", u.as_str())], fields].concat(), &[]);
+            assert!(r.status == status && (status == 200 || text_of(&r).contains(want)), "{path} {fields:?}: {} {}", r.status, text_of(&r));
+        }
+        let lost = b"<img src=http://127.0.0.1:1/x.png><p>x";
+        let html = "/forms/chromium/convert/html";
+        assert_eq!(post(&s, html, &[("failOnResourceLoadingFailed", "true")], &[("index.html", lost)]).status, 409);
+        assert_eq!(post(&s, html, &[("failOnResourceLoadingFailed", "true"), ("ignoreResourceLoadingFailedDomains", "[\"127.0.0.1\"]")], &[("index.html", lost)]).status, 200);
+
+        // What may not be reached.
+        let shut = server(&["--chromium-deny-private-ips", "--chromium-allow-list=^http://127\\.0\\.0\\.1:\\d+/(p|s|more),\"^x{1,2}\""]);
+        assert_eq!(shut.config.list("chromium-allow-list").len(), 2);
+        let r = post(&shut, print, &[("url", &page), ("failOnResourceLoadingFailed", "true")], &[]);
+        assert!(r.status == 403 && text_of(&r) == load::FORBIDDEN, "the address it points on to is not on the list");
+        assert_eq!(post(&shut, print, &[("url", &url("/plain"))], &[]).status, 200);
+        let shut = server(&["--chromium-deny-private-ips"]);
+        assert_eq!(post(&shut, print, &[("url", &page)], &[]).status, 403);
+        assert_eq!(post(&shut, html, &[("failOnResourceLoadingFailed", "true")], &[("index.html", format!("<img src={at}/p.svg>").as_bytes())]).status, 409);
+    }
+
+    #[test]
+    fn files_downloaded_first() {
+        let s = server(&["--api-timeout", "20s", "--api-download-from-max-entries", "3", "--api-download-from-max-retry", "1"]);
+        let (at, got) = site(shop);
+        let office = "/forms/libreoffice/convert";
+        let from = format!(r#"[{{"url":"{at}/named","extraHttpHeaders":{{"Authorization":"Bearer x"}}}},{{"url":"{at}/files/b.txt?q"}},{{"url":"{at}/plain","filename":"../a.txt"}}]"#);
+        let r = post(&s, office, &[("downloadFrom", &from), ("stages", r#"[{"op":"merge"}]"#)], &[]);
+        let d = pdf(&r);
+        let all: Vec<String> = (0..d.page_count()).map(|i| crate::text::extract_text(&d.page(i).unwrap()).trim().to_string()).collect();
+        assert_eq!(all, ["a <b> c", "by its path", "from a site"]);
+        assert_eq!(got.lock().unwrap().iter().find(|q| q.path == "/named").unwrap().header("Authorization"), Some("Bearer x"));
+        for (from, status, want) in [
+            (format!("[{{\"url\":\"{at}/named\"}},{{\"url\":\"/x\"}}]"), 400, "'downloadFrom' entry 1 is invalid (want an absolute URL with an http or https scheme and a host, such as https://example.com/file.pdf)"),
+            (format!("[{{\"url\":\"{at}/zip\"}}]"), 400, "nothing names the file"),
+            (format!("[{{\"url\":\"{at}/none\"}}]"), 400, "the server answered 404 Not Found"),
+            ("[{\"url\":\"http://nope.invalid/a.txt\"}]".into(), 400, "entry 0 is invalid (the host 'nope.invalid' does not resolve)"),
+            ("[1,2,3,4]".into(), 400, "at most 3"),
+            ("{}".into(), 400, "a JSON list"),
+        ] {
+            let r = post(&s, office, &[("downloadFrom", &from)], &[]);
+            assert!(r.status == status && text(&r).contains(want), "{from}: {} {}", r.status, text(&r));
+        }
+        let before = got.lock().unwrap().len();
+        assert_eq!(post(&s, office, &[("downloadFrom", &format!("[{{\"url\":\"{at}/500\"}}]"))], &[]).status, 400);
+        assert_eq!(got.lock().unwrap().len() - before, 2, "it is tried again");
+        let from = format!("[{{\"url\":\"{at}/named\"}}]");
+        assert_eq!(post(&server(&["--api-disable-download-from"]), office, &[("downloadFrom", &from)], &[]).status, 400);
+        assert_eq!(post(&server(&["--api-download-from-deny-list", "/named$"]), office, &[("downloadFrom", &from)], &[]).status, 403);
+    }
+
+    fn text_of(r: &Response) -> String {
+        if r.body.starts_with(b"%PDF") { "a PDF file".into() } else { text(r) }
     }
 
     fn ops_title(d: &Document) -> String {

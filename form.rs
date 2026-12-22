@@ -38,7 +38,7 @@ pub struct Form {
 
 /// The value of a parameter in a header: `boundary` in
 /// `multipart/form-data; boundary=x`.
-fn parameter(header: &str, name: &str) -> Option<String> {
+pub(super) fn parameter(header: &str, name: &str) -> Option<String> {
     let mut rest = &header[header.find(';')? + 1..];
     loop {
         rest = rest.trim_start_matches([' ', '\t', ';']);
@@ -84,7 +84,7 @@ fn find(d: &[u8], what: &[u8], from: usize) -> Option<usize> {
 }
 
 /// The last part of a name, without what could lead out of a folder.
-fn base(name: &str) -> String {
+pub(super) fn base(name: &str) -> String {
     let n = name.rsplit(['/', '\\']).next().unwrap_or("").replace("%22", "\"");
     n.chars().filter(|c| *c >= ' ').collect()
 }
@@ -154,7 +154,7 @@ impl Form {
     }
 
     /// A file that comes later takes the place of one with the same name.
-    fn add(&mut self, f: File) {
+    pub(super) fn add(&mut self, f: File) {
         self.files.retain(|o| o.name != f.name);
         self.files.push(f);
     }

@@ -2,7 +2,8 @@
 
 use super::form::{field, invalid, Field, Form, Kind};
 use super::http::{Request, Response};
-use super::{office, openapi, web, Fail, Server};
+use super::web::From;
+use super::{load, office, openapi, web, Fail, Server};
 use crate::ops::{self, File, Stage};
 use crate::pdf::document::Document;
 use crate::util::json::Json;
@@ -26,6 +27,14 @@ pub const READERS: [(&str, &str); 5] = [
     ("attachments", "the attached files"),
     ("form", "the fields of the form, with the values that each takes"),
 ];
+
+/// Where the pages of the routes for them come from.
+pub const WEB: [(&str, From, &str); 3] = [("html", From::Html, "HTML"), ("markdown", From::Markdown, "Markdown in a page of HTML"), ("url", From::Url, "The page at an address")];
+
+/// The fields of a page that comes from there.
+pub fn own(from: From) -> &'static [Field] {
+    if from == From::Url { web::URL } else { &[] }
+}
 
 type Answer = Result<Response, Fail>;
 
@@ -80,17 +89,20 @@ fn debug(s: &Server) -> Response {
 fn post(s: &Arc<Server>, q: Request, path: &str, until: Instant) -> (Option<String>, Answer) {
     let on = |n: &str| !s.config.on(n);
     enum To {
-        Web { markdown: bool, picture: bool },
+        Web { from: From, picture: bool },
         Office,
         Pipe,
         Op(&'static ops::Op),
         Read(&'static str),
     }
     let to = match path {
-        "/forms/chromium/convert/html" if on("chromium-disable-routes") => To::Web { markdown: false, picture: false },
-        "/forms/chromium/convert/markdown" if on("chromium-disable-routes") => To::Web { markdown: true, picture: false },
-        "/forms/chromium/screenshot/html" if on("chromium-disable-routes") => To::Web { markdown: false, picture: true },
-        "/forms/chromium/screenshot/markdown" if on("chromium-disable-routes") => To::Web { markdown: true, picture: true },
+        p if p.starts_with("/forms/chromium/") && on("chromium-disable-routes") => {
+            let (what, from) = p["/forms/chromium/".len()..].split_once('/').unwrap_or_default();
+            match (what, WEB.iter().find(|w| w.0 == from)) {
+                ("convert" | "screenshot", Some(w)) => To::Web { from: w.1, picture: what == "screenshot" },
+                _ => return (None, Err(missing(&q.path))),
+            }
+        }
         "/forms/libreoffice/convert" if on("libreoffice-disable-routes") => To::Office,
         "/forms/pdf/pipe" if on("pdf-disable-routes") => To::Pipe,
         p if p.starts_with("/forms/pdf/") && on("pdf-disable-routes") => {
@@ -126,20 +138,19 @@ fn post(s: &Arc<Server>, q: Request, path: &str, until: Instant) -> (Option<Stri
     let a = s.work(gate, until, move || {
         let mut form = Form::parse(&kind, &q.body).map_err(|e| Fail(400, format!("Invalid form data: {e}")))?;
         drop(q);
+        crate::util::net::set_rules(load::rules(&me.config, "pdf"));
+        load::download(&me, &mut form, until)?;
         form.sort();
-        if form.text("downloadFrom").is_some() {
-            return Err(Fail(400, "Invalid form data: form field 'downloadFrom' is not available on this server".into()));
-        }
         match to {
-            To::Web { markdown, picture: false } => {
-                form.check(&[COMMON, STAGES, web::PAGE, web::PRINT])?;
+            To::Web { from, picture: false } => {
+                form.check(&[own(from), COMMON, STAGES, web::PAGE, web::PRINT])?;
                 let list = stages(&me, &form)?;
-                let pdf = web::print(&me, &form, markdown)?;
+                let pdf = web::print(&me, &form, from, until)?;
                 finish(list, vec![File::new(format!("{}.pdf", super::uuid()), pdf)], &form, name)
             }
-            To::Web { markdown, picture: true } => {
-                form.check(&[COMMON, web::PAGE, web::PICTURE])?;
-                let (data, end) = web::picture(&me, &form, markdown)?;
+            To::Web { from, picture: true } => {
+                form.check(&[own(from), COMMON, web::PAGE, web::PICTURE])?;
+                let (data, end) = web::picture(&me, &form, from, until)?;
                 Ok(deliver(vec![File::new(format!("{}.{end}", super::uuid()), data)], name))
             }
             To::Office => {
@@ -187,6 +198,9 @@ fn has_files(form: &Form) -> Result<(), Fail> {
 
 /// What a stage says, as a sentence.
 fn failed(e: String) -> Fail {
+    if e.contains(crate::util::net::DENIED) {
+        return Fail(403, load::FORBIDDEN.into());
+    }
     let mut c = e.chars();
     Fail(400, c.next().map(|f| f.to_uppercase().collect::<String>() + c.as_str()).unwrap_or_default())
 }

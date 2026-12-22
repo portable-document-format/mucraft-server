@@ -1,6 +1,7 @@
 //! Web pages as PDF files and as images: what Gotenberg has a browser for.
 
 use super::form::{field, invalid, time, Field, Form, Kind};
+use super::load::{address, Files};
 use super::{Fail, Server};
 use crate::codec::{jpeg, webp};
 use crate::formats::web::{open_page, WebDocument};
@@ -10,7 +11,20 @@ use crate::output::raster::{encode, Colors, Format};
 use crate::raster::pixmap::Pixmap;
 use crate::render::RenderOptions;
 use crate::util::json::Json;
-use std::sync::{Arc, Mutex};
+use crate::util::net::Url;
+use std::sync::Arc;
+use std::time::Instant;
+
+/// Where a page comes from.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum From {
+    Html,
+    Markdown,
+    Url,
+}
+
+/// The field of the routes for addresses.
+pub const URL: &[Field] = &[field("url", Kind::Text, "the page, https://example.com")];
 
 /// What both print and pictures take.
 pub const PAGE: &[Field] = &[
@@ -20,15 +34,15 @@ pub const PAGE: &[Field] = &[
     field("waitForWindowStatus", Kind::Text, "what window.status has to be"),
     field("skipNetworkIdleEvent", Kind::Flag, "does not wait for the network"),
     field("skipNetworkAlmostIdleEvent", Kind::Flag, "does not wait for the network"),
-    field("failOnHttpStatusCodes", Kind::List, "statuses of the page that answer 409"),
+    field("failOnHttpStatusCodes", Kind::List, "statuses of the page that answer 409 ([499, 599]: all from 400 on)"),
     field("failOnResourceHttpStatusCodes", Kind::List, "statuses of what it loads that answer 409"),
     field("ignoreResourceHttpStatusDomains", Kind::List, "domains that these do not count for"),
     field("failOnResourceLoadingFailed", Kind::Flag, "answers 409 when a file that the page names is missing"),
     field("ignoreResourceLoadingFailedDomains", Kind::List, "domains that this does not count for"),
     field("failOnConsoleExceptions", Kind::Flag, "answers 409 when a script fails"),
     field("failOnConsoleMessageTypes", Kind::List, "messages that answer 409"),
-    field("cookies", Kind::List, "cookies for what is loaded"),
-    field("extraHttpHeaders", Kind::Object, "headers for what is loaded"),
+    field("cookies", Kind::List, "cookies for what is loaded: [{\"name\": …, \"value\": …, \"domain\": …}]"),
+    field("extraHttpHeaders", Kind::Object, "headers for what is loaded; ;scope=REGEX at the end of a value says for which addresses"),
     field("userAgent", Kind::Text, "the name that it is loaded under"),
     field("emulatedMediaType", Kind::Text, "screen or print"),
     field("emulatedMediaFeatures", Kind::Object, "{\"prefers-color-scheme\": \"dark\"}"),
@@ -64,11 +78,23 @@ pub const PICTURE: &[Field] = &[
     field("optimizeForSpeed", Kind::Flag, "faster, for a larger file"),
 ];
 
-/// The page, in which Markdown has been put where it is asked for.
-fn source(form: &Form, with_markdown: bool) -> Result<Vec<u8>, Fail> {
+/// A page, or where it is.
+enum Page {
+    Text(Vec<u8>),
+    At(Url),
+}
+
+/// The page of the form, in which Markdown has been put where it is asked
+/// for.
+fn source(form: &Form, from: From) -> Result<Page, Fail> {
+    if from == From::Url {
+        let u = form.text("url").ok_or_else(|| Fail(400, "Invalid form data: form field 'url' is required".into()))?;
+        let at = address(u, "https://example.com").map_err(|e| Fail(400, format!("Invalid form data: form field 'url' is invalid (got '{u}', {e})")))?;
+        return Ok(Page::At(at));
+    }
     let index = form.file("index.html").ok_or_else(|| Fail(400, "Invalid form data: form file 'index.html' is required".into()))?;
-    if !with_markdown {
-        return Ok(index.data.to_vec());
+    if from == From::Html {
+        return Ok(Page::Text(index.data.to_vec()));
     }
     let text = html::decode(&index.data);
     let mut out = String::with_capacity(text.len());
@@ -89,7 +115,7 @@ fn source(form: &Form, with_markdown: bool) -> Result<Vec<u8>, Fail> {
     }
     out.push_str(rest);
     // The text is UTF-8 now, whatever it says.
-    Ok([b"\xEF\xBB\xBF", out.as_bytes()].concat())
+    Ok(Page::Text([b"\xEF\xBB\xBF", out.as_bytes()].concat()))
 }
 
 /// HTML without scripts.
@@ -129,38 +155,27 @@ fn common(form: &Form, limit: f64) -> Result<Flow, Fail> {
     Ok(flow)
 }
 
-/// Lays the page out; the files that it names are those of the form, by
-/// their names without folders.
-fn open(s: &Server, form: &Form, page: &[u8], flow: &Flow) -> Result<WebDocument, Fail> {
-    let lost: Mutex<Vec<String>> = Mutex::new(Vec::new());
-    let load = |name: &str| -> Option<Vec<u8>> {
-        let base = name.rsplit(['/', '\\']).next().unwrap_or("");
-        let found = if name.contains("://") || name.starts_with("//") { None } else { form.file(base) };
-        if found.is_none() {
-            let mut l = lost.lock().unwrap_or_else(|e| e.into_inner());
-            if !l.iter().any(|n| n == name) {
-                l.push(name.to_string());
-            }
+/// Lays the page out, with what it names.
+fn open(s: &Server, form: &Form, page: Page, flow: &Flow, until: Instant) -> Result<WebDocument, Fail> {
+    let files = Files::new(s, form, until)?;
+    let (page, path, usual, flow) = match page {
+        Page::Text(p) => (p, "index.html".to_string(), "index.html".to_string(), flow.clone()),
+        Page::At(u) => {
+            let (p, at) = files.page(&u)?;
+            (p, at.to_string(), at.to_string(), Flow { url: at.to_string(), ..flow.clone() })
         }
-        found.map(|f| f.data.to_vec())
     };
-    let mut d = open_page(page, &load, flow);
-    let lost = std::mem::take(&mut *lost.lock().unwrap_or_else(|e| e.into_inner()));
-    if !lost.is_empty() {
-        let list = lost.join(", ");
-        if form.flag("failOnResourceLoadingFailed", false) {
-            return Err(Fail(409, format!("The page could not load: {list}")));
-        }
-        s.log("warn", "the page names files that are missing", &[("files", list.into())]);
-    }
+    let load = |name: &str| files.get(name);
+    let mut d = open_page(&page, &path, &load, &flow, &|html| files.ahead(html, &path));
+    files.check(s)?;
     if let Some(w) = form.text("waitForSelector") {
-        let seen = if flow.pick == w { d.picked().is_some() } else { open_page(page, &load, &Flow { pick: w.to_string(), ..flow.clone() }).picked().is_some() };
+        let seen = if flow.pick == w { d.picked().is_some() } else { open_page(&page, &path, &load, &Flow { pick: w.to_string(), ..flow.clone() }, &|_| {}).picked().is_some() };
         if !seen {
             return Err(Fail(503, format!("The selector '{w}' (waitForSelector) did not become visible within the time limit. Increase it with --api-timeout (API_TIMEOUT), or check the selector.")));
         }
     }
     if d.info.title.is_empty() {
-        d.info.title = "index.html".into();
+        d.info.title = usual;
     }
     Ok(d)
 }
@@ -179,8 +194,8 @@ pub fn some_pages(form: &Form, count: usize) -> Result<Vec<usize>, Fail> {
 }
 
 /// The page as a PDF file.
-pub fn print(s: &Arc<Server>, form: &Form, with_markdown: bool) -> Result<Vec<u8>, Fail> {
-    let page = source(form, with_markdown)?;
+pub fn print(s: &Arc<Server>, form: &Form, from: From, until: Instant) -> Result<Vec<u8>, Fail> {
+    let page = source(form, from)?;
     let mut flow = common(form, s.config.seconds("api-timeout"))?;
     let mut size = paper(form.text("paperSize").unwrap_or("Letter")).map_err(|_| Fail(400, invalid("paperSize", form.text("paperSize").unwrap_or(""), "A0, A1, A2, A3, A4, A5, B4, B5, Letter, Legal or Tabloid")))?;
     size = (form.length("paperWidth").unwrap_or(size.0), form.length("paperHeight").unwrap_or(size.1));
@@ -210,7 +225,7 @@ pub fn print(s: &Arc<Server>, form: &Form, with_markdown: bool) -> Result<Vec<u8
     if form.flag("nativeTaggedPdf", false) {
         s.log("warn", "nativeTaggedPdf is not available: the file has no tags", &[]);
     }
-    let doc = open(s, form, &page, &flow)?;
+    let doc = open(s, form, page, &flow, until)?;
     let pages = some_pages(form, doc.page_count())?;
     let mut out = Vec::new();
     crate::output::write_pdf(&AnyDocument::Other(Box::new(doc)), &pages, &mut out).map_err(|e| Fail(500, e.to_string()))?;
@@ -218,8 +233,8 @@ pub fn print(s: &Arc<Server>, form: &Form, with_markdown: bool) -> Result<Vec<u8
 }
 
 /// The page as an image, and what its name ends with.
-pub fn picture(s: &Arc<Server>, form: &Form, with_markdown: bool) -> Result<(Vec<u8>, &'static str), Fail> {
-    let page = source(form, with_markdown)?;
+pub fn picture(s: &Arc<Server>, form: &Form, from: From, until: Instant) -> Result<(Vec<u8>, &'static str), Fail> {
+    let page = source(form, from)?;
     let mut flow = common(form, s.config.seconds("api-timeout"))?;
     // Pictures are of screens, unless paper is asked for.
     flow.screen = form.text("emulatedMediaType") != Some("print");
@@ -250,7 +265,7 @@ pub fn picture(s: &Arc<Server>, form: &Form, with_markdown: bool) -> Result<(Vec
     let whole = !form.flag("clip", false) || selector.is_some();
     flow.one_page = whole.then_some(h * 0.75);
     flow.pick = selector.unwrap_or("").to_string();
-    let doc = open(s, form, &page, &flow)?;
+    let doc = open(s, form, page, &flow, until)?;
     let spot = match selector {
         None => None,
         Some(v) => Some(doc.picked().ok_or_else(|| Fail(400, format!("Invalid form data: form field 'selector' is invalid: nothing that is visible matches '{v}'")))?.1),
