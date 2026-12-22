@@ -1,6 +1,7 @@
 //! The HTTP server: the routes of Gotenberg 9, without a browser or an
 //! office program behind them.
 
+mod auth;
 pub mod form;
 pub mod http;
 mod load;
@@ -29,6 +30,11 @@ pub const FLAGS: &[(&str, &str, &str)] = &[
     ("api-body-limit", "", "how large a request may be, as 100MB (without a limit 2GB)"),
     ("api-correlation-id-header", "Gotenberg-Trace", "the header that names a request"),
     ("api-enable-debug-route", "false", "answer /debug"),
+    ("api-enable-basic-auth", "false", "only for those who give the name and the word in GOTENBERG_API_BASIC_AUTH_USERNAME and _PASSWORD"),
+    ("api-enable-oidc-auth", "false", "only for those who give a token of an OpenID provider"),
+    ("api-oidc-issuer", "", "the address of the provider"),
+    ("api-oidc-audience", "", "whom its tokens have to be for"),
+    ("api-oidc-jwks-url", "", "where its keys are (it says so itself)"),
     ("api-disable-download-from", "false", "without the field downloadFrom"),
     ("api-download-from-allow-list", "", "as chromium-allow-list, for downloadFrom"),
     ("api-download-from-deny-list", "", "as chromium-deny-list"),
@@ -76,7 +82,7 @@ pub const FLAGS: &[(&str, &str, &str)] = &[
 ];
 
 /// What only the environment tells, and nobody is shown.
-const HIDDEN: [&str; 3] = ["AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN"];
+const HIDDEN: [&str; 5] = ["AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN", auth::BASIC[0], auth::BASIC[1]];
 
 #[derive(Clone, Default)]
 struct Hidden(BTreeMap<&'static str, String>);
@@ -159,7 +165,7 @@ impl Config {
                 _ => {}
             }
         }
-        Ok(())
+        auth::check(self)
     }
 
     pub fn set(&mut self, name: &'static str, value: &str) {
@@ -299,6 +305,7 @@ pub struct Server {
     web: Arc<Gate>,
     office: Arc<Gate>,
     pdf: Arc<Gate>,
+    auth: auth::Auth,
     counts: Counts,
     ending: AtomicBool,
     connections: AtomicUsize,
@@ -327,6 +334,7 @@ impl Server {
             office: Gate::new("libreoffice", &config),
             pdf: Gate::new("pdf", &config),
             config,
+            auth: auth::Auth::default(),
             counts: Counts::default(),
             ending: AtomicBool::new(false),
             connections: AtomicUsize::new(0),
@@ -408,7 +416,12 @@ impl Server {
             ("bytes_out", r.body.len().into()),
         ];
         self.log(if quiet { "debug" } else { "info" }, "request handled", &fields);
-        r.with(&header, trace).with("Gotenberg-Version", env!("CARGO_PKG_VERSION"))
+        let r = r.with(&header, trace);
+        if r.status == 401 {
+            return r.with("WWW-Authenticate", auth::challenge(&self.config));
+        }
+        // Nobody learns the version without having signed in.
+        if auth::on(&self.config) && matches!(r.status, 404 | 405) { r } else { r.with("Gotenberg-Version", env!("CARGO_PKG_VERSION")) }
     }
 
     pub(crate) fn metrics(&self) -> String {
@@ -501,27 +514,37 @@ impl Server {
         loop {
             // A connection without a request is not kept for long.
             let _ = c.set_read_timeout(Some(Duration::from_secs(75)));
-            let mut go = || (&mut &*c).write_all(b"HTTP/1.1 100 Continue\r\n\r\n");
+            // The body of a request that is turned away is not waited for.
+            let mut go = |q: &Request, waits: bool| {
+                let may = routes::open(self, q) || self.auth.allows(self, q).is_ok();
+                if may && waits {
+                    (&mut &*c).write_all(b"HTTP/1.1 100 Continue\r\n\r\n")?;
+                }
+                Ok(may)
+            };
             let q = match http::read(&mut r, most, &mut go) {
                 Ok(q) => q,
                 Err(Bad::Closed) => return,
                 Err(Bad::Status(status, why)) => {
                     let _ = Response::text(status, why).write(&mut &*c, false, false);
-                    // What is still coming is read, or the answer gets lost.
-                    let _ = c.shutdown(std::net::Shutdown::Write);
-                    let _ = c.set_read_timeout(Some(Duration::from_millis(500)));
-                    let _ = std::io::copy(&mut std::io::Read::take(&mut r, 16 << 20), &mut std::io::sink());
-                    return;
+                    return rest(c, &mut r);
                 }
             };
             let keep = q.keep && !self.ending.load(Ordering::SeqCst);
             let head = q.method == "HEAD";
             let a = self.answer(q, &from);
             if a.write(&mut &*c, keep, head).is_err() || !keep {
-                return;
+                return if a.status == 401 { rest(c, &mut r) };
             }
         }
     }
+}
+
+/// Reads what is still coming, or the answer would get lost.
+fn rest(c: &TcpStream, r: &mut impl std::io::Read) {
+    let _ = c.shutdown(std::net::Shutdown::Write);
+    let _ = c.set_read_timeout(Some(Duration::from_millis(500)));
+    let _ = std::io::copy(&mut std::io::Read::take(r, 16 << 20), &mut std::io::sink());
 }
 
 /// Runs a server with these settings until it is told to end.
@@ -702,7 +725,7 @@ mod tests {
                 let (c, log) = (c.unwrap(), log.clone());
                 std::thread::spawn(move || {
                     let mut r = BufReader::new(&c);
-                    while let Ok(q) = http::read(&mut r, 1 << 30, &mut || Ok(())) {
+                    while let Ok(q) = http::read(&mut r, 1 << 30, &mut |_, _| Ok(true)) {
                         let a = answer(&q);
                         log.lock().unwrap().push(q);
                         a.write(&mut &c, true, false).unwrap();

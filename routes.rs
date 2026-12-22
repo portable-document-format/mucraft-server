@@ -38,8 +38,18 @@ pub fn own(from: From) -> &'static [Field] {
 
 type Answer = Result<Response, Fail>;
 
+/// Whether the path is one that everybody may ask.
+pub(super) fn open(s: &Server, q: &Request) -> bool {
+    q.path.strip_prefix(s.config.get("api-root-path").trim_end_matches('/')) == Some("/health")
+}
+
 /// The route of a request, for counting, and the answer.
 pub(super) fn dispatch(s: &Arc<Server>, q: Request, trace: &str, until: Instant) -> (String, Answer) {
+    if !open(s, &q) {
+        if let Err(f) = s.auth.allows(s, &q) {
+            return ("none".into(), Err(f));
+        }
+    }
     let root = s.config.get("api-root-path").trim_end_matches('/').to_string();
     let path = match q.path.strip_prefix(&root) {
         Some("") => "/".to_string(),

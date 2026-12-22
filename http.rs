@@ -53,9 +53,10 @@ fn line(r: &mut impl BufRead, left: &mut usize) -> Result<String, Bad> {
     Ok(String::from_utf8_lossy(&v).into_owned())
 }
 
-/// Reads a request; `go` is told when the other side waits for a word before
-/// it sends the body, which has at most `most` bytes.
-pub fn read(r: &mut impl BufRead, most: usize, go: &mut dyn FnMut() -> std::io::Result<()>) -> Result<Request, Bad> {
+/// Reads a request, whose body has at most `most` bytes. `go` decides, when
+/// all but the body is there, whether that is read; it is told whether the
+/// other side waits for a word before it sends the body.
+pub fn read(r: &mut impl BufRead, most: usize, go: &mut dyn FnMut(&Request, bool) -> std::io::Result<bool>) -> Result<Request, Bad> {
     let mut left = HEAD;
     let mut first = line(r, &mut left)?;
     // Empty lines before a request do not count.
@@ -95,8 +96,10 @@ pub fn read(r: &mut impl BufRead, most: usize, go: &mut dyn FnMut() -> std::io::
     if length.is_some_and(|n| n > most) {
         return Err(Bad::Status(413, "The request is too large"));
     }
-    if (chunked || length.is_some_and(|n| n > 0)) && has("Expect", "100-continue") {
-        go()?;
+    let more = chunked || length.is_some_and(|n| n > 0);
+    if !go(&q, more && has("Expect", "100-continue"))? {
+        q.keep &= !more;
+        return Ok(q);
     }
     if chunked {
         loop {
@@ -228,7 +231,7 @@ mod tests {
     use super::*;
 
     fn parse(s: &[u8]) -> Result<Request, Bad> {
-        read(&mut &s[..], 100, &mut || Ok(()))
+        read(&mut &s[..], 100, &mut |_, _| Ok(true))
     }
 
     #[test]
