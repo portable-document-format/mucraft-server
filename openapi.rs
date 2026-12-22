@@ -5,6 +5,16 @@ use super::{office, routes, web, Server};
 use crate::ops::{self, Effect};
 use crate::util::json::Json;
 
+/// Headers of the routes that make files.
+const HEADERS: &[(&str, &str)] = &[
+    ("Gotenberg-Output-Filename", "the name of the result, without its ending"),
+    ("Gotenberg-Webhook-Url", "where the result goes; the answer is 204"),
+    ("Gotenberg-Webhook-Events-Url", "where it is told how that went"),
+    ("Gotenberg-Webhook-Method", "POST, PUT or PATCH"),
+    ("Gotenberg-Webhook-Extra-Http-Headers", "a JSON object of headers for both"),
+    (super::send::KEY, "the name of the result in the bucket of the server; the answer is 204"),
+];
+
 pub fn yaml(s: &Server) -> String {
     let root = s.config.get("api-root-path").trim_end_matches('/');
     let q = |s: &str| Json::from(s).to_string();
@@ -24,7 +34,12 @@ pub fn yaml(s: &Server) -> String {
         o += &format!("  {path}:\n    get:\n      summary: {}\n      responses:\n        \"200\":\n          description: OK\n          content:\n            {kind}: {{}}\n", q(what));
     }
     let mut post = |path: &str, what: &str, fields: Vec<(String, &'static str, String, bool)>, kinds: &[&str]| {
-        o += &format!("  {path}:\n    post:\n      summary: {}\n      requestBody:\n        required: true\n        content:\n          multipart/form-data:\n            schema:\n              type: object\n", q(what));
+        o += &format!("  {path}:\n    post:\n      summary: {}\n", q(what));
+        if kinds != ["application/json"] {
+            o += "      parameters:\n";
+            HEADERS.iter().for_each(|h| o += &format!("        - $ref: \"#/components/parameters/{}\"\n", h.0));
+        }
+        o += "      requestBody:\n        required: true\n        content:\n          multipart/form-data:\n            schema:\n              type: object\n";
         let needed: Vec<&str> = Some("files").into_iter().filter(|_| !path.ends_with("/url")).chain(fields.iter().filter(|f| f.3).map(|f| f.0.as_str())).collect();
         o += &format!("              required: [{}]\n              properties:\n", needed.join(", "));
         o += "                files:\n                  type: array\n                  items: { type: string, format: binary }\n                archives:\n                  type: array\n                  description: ZIP files whose entries count as files\n                  items: { type: string, format: binary }\n";
@@ -36,6 +51,9 @@ pub fn yaml(s: &Server) -> String {
         }
         o += "      responses:\n        \"200\":\n          description: The result; several files come in a ZIP file\n          content:\n";
         kinds.iter().for_each(|k| o += &format!("            {k}: {{}}\n"));
+        if kinds != ["application/json"] {
+            o += "        \"204\":\n          description: The result goes to the webhook, or is in the bucket\n";
+        }
         o += "        \"400\":\n          description: A field, a stage or a file is wrong; the text says which\n          content:\n            text/plain: {}\n        \"429\":\n          description: Too many requests wait\n        \"503\":\n          description: The request took too long\n";
     };
     let of = |lists: &[&[Field]]| -> Vec<(String, &'static str, String, bool)> {
@@ -97,6 +115,10 @@ pub fn yaml(s: &Server) -> String {
             let own: &[&[Field]] = if name == "form" { &[routes::COMMON, routes::READ, routes::READ_FORM] } else { &[routes::COMMON, routes::READ] };
             post(&format!("/forms/pdf/{name}"), &format!("Reads {what}"), of(own), &["application/json"]);
         }
+    }
+    o += "components:\n  parameters:\n";
+    for (name, help) in HEADERS {
+        o += &format!("    {name}:\n      name: {name}\n      in: header\n      description: {}\n      schema: {{ type: string }}\n", q(help));
     }
     o
 }

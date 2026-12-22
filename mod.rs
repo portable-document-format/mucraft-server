@@ -7,6 +7,7 @@ mod load;
 mod office;
 mod openapi;
 mod routes;
+mod send;
 mod web;
 
 use crate::js::regex::Regex;
@@ -54,19 +55,45 @@ pub const FLAGS: &[(&str, &str, &str)] = &[
     ("pdf-deny-list", "", "as chromium-deny-list"),
     ("pdf-deny-private-ips", "false", "none in private networks"),
     ("pdf-deny-public-ips", "false", "none on the internet"),
+    ("webhook-disable", "false", "without webhooks"),
+    ("webhook-enable-sync-mode", "false", "answer when the webhook has the result, not at once"),
+    ("webhook-allow-list", "", "as chromium-allow-list, for webhooks"),
+    ("webhook-deny-list", "", "as chromium-deny-list"),
+    ("webhook-deny-private-ips", "false", "none in private networks"),
+    ("webhook-deny-public-ips", "false", "none on the internet"),
+    ("webhook-client-timeout", "30s", "how long a call to a webhook may take"),
+    ("webhook-max-retry", "4", "how often a call is tried again"),
+    ("webhook-retry-min-wait", "1s", "how long to wait before that, twice as long each time"),
+    ("webhook-retry-max-wait", "30s", "how long to wait at most"),
+    ("s3-bucket", "", "the bucket for results of requests with the header MuCraft-Bucket-Key"),
+    ("s3-region", "us-east-1", "its region"),
+    ("s3-endpoint", "", "the server that has it, as https://minio.example.com (Amazon's)"),
+    ("s3-max-retry", "4", "how often an upload is tried again"),
     ("gotenberg-graceful-shutdown-duration", "30s", "how long requests may go on after a signal to end"),
     ("log-level", "info", "error, warn, info or debug"),
     ("log-format", "auto", "auto, json, gcp or text"),
     ("log-fields-prefix", "", "what the names of fields in the log start with"),
 ];
 
+/// What only the environment tells, and nobody is shown.
+const HIDDEN: [&str; 3] = ["AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN"];
+
+#[derive(Clone, Default)]
+struct Hidden(BTreeMap<&'static str, String>);
+
+impl std::fmt::Debug for Hidden {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("…")
+    }
+}
+
 /// The settings of a server.
 #[derive(Clone, Debug)]
-pub struct Config(BTreeMap<&'static str, String>);
+pub struct Config(BTreeMap<&'static str, String>, Hidden);
 
 impl Default for Config {
     fn default() -> Self {
-        Config(FLAGS.iter().map(|f| (f.0, f.1.to_string())).collect())
+        Config(FLAGS.iter().map(|f| (f.0, f.1.to_string())).collect(), Hidden::default())
     }
 }
 
@@ -80,6 +107,7 @@ impl Config {
                 c.0.insert(name, v);
             }
         }
+        c.1 = Hidden(HIDDEN.iter().filter_map(|n| Some((*n, std::env::var(n).ok()?))).collect());
         let mut given_before = std::collections::BTreeSet::new();
         let mut it = args.iter().peekable();
         while let Some(a) = it.next() {
@@ -110,8 +138,14 @@ impl Config {
             let v = self.get(n);
             match *n {
                 "api-port" if v.parse::<u16>().is_err() => return bad(n, "a port"),
-                "api-timeout" | "gotenberg-graceful-shutdown-duration" if form::time(v).is_none_or(|t| t > 1e6) => return bad(n, "a time such as 30s"),
+                "api-timeout" | "gotenberg-graceful-shutdown-duration" | "webhook-client-timeout" | "webhook-retry-min-wait" | "webhook-retry-max-wait" if form::time(v).is_none_or(|t| t > 1e6) => return bad(n, "a time such as 30s"),
                 "api-body-limit" if !v.is_empty() && size(v).is_none() => return bad(n, "a size such as 100MB"),
+                "s3-endpoint" if !v.is_empty() => {
+                    if let Err(w) = load::address(v, "https://minio.example.com") {
+                        return Err(format!("--{n}: {w}"));
+                    }
+                }
+                "s3-bucket" if !v.is_empty() && HIDDEN[..2].iter().any(|n| self.hidden(n).is_empty()) => return Err(format!("--{n} needs {} and {} in the environment", HIDDEN[0], HIDDEN[1])),
                 "log-level" if !["error", "warn", "info", "debug"].contains(&v) => return bad(n, "error, warn, info or debug"),
                 "log-format" if !["auto", "json", "gcp", "text"].contains(&v) => return bad(n, "auto, json, gcp or text"),
                 _ if n.ends_with("-max-concurrency") && !n.starts_with("api") && !v.is_empty() && v.parse::<usize>().is_ok_and(|n| n == 0) => return bad(n, "at least 1"),
@@ -134,6 +168,10 @@ impl Config {
 
     pub fn get(&self, name: &str) -> &str {
         self.0.get(name).map_or("", |v| v.as_str())
+    }
+
+    fn hidden(&self, name: &str) -> &str {
+        self.1 .0.get(name).map_or("", |v| v.as_str())
     }
 
     fn on(&self, name: &str) -> bool {
@@ -345,7 +383,7 @@ impl Server {
         self.counts.active.fetch_add(1, Ordering::Relaxed);
         let (method, path) = (q.method.clone(), q.path.clone());
         let until = start + Duration::from_secs_f64(self.config.seconds("api-timeout"));
-        let (route, r) = routes::dispatch(self, q, until);
+        let (route, r) = routes::dispatch(self, q, &trace, until);
         let route = route.as_str();
         self.counts.active.fetch_sub(1, Ordering::Relaxed);
         let r = r.unwrap_or_else(|Fail(status, message)| {
@@ -689,6 +727,113 @@ mod tests {
             "/files/b.txt" => Response::new(200, "text/plain", "by its path"),
             "/500" => Response::text(500, "broken"),
             _ => Response::text(404, "none"),
+        }
+    }
+
+    fn send(s: &Arc<Server>, path: &str, headers: &[(&str, &str)], parts: &[(&str, &str)]) -> Response {
+        let kind = ("Content-Type", "multipart/form-data; boundary=X");
+        let headers = [kind, ("Gotenberg-Trace", "t1")].iter().chain(headers).map(|h| (h.0.to_string(), h.1.to_string())).collect();
+        s.answer(Request { method: "POST".into(), path: path.into(), headers, body: form(parts, &[("index.html", HTML)]), ..Request::default() }, "")
+    }
+
+    /// Takes what comes, but for the paths that say otherwise.
+    fn taker(q: &Request) -> Response {
+        match q.path.as_str() {
+            "/500" => Response::text(500, "broken"),
+            "/404" => Response::text(404, "none"),
+            "/bucket/no.pdf" => Response::new(403, "application/xml", "<Error><Code>AccessDenied</Code></Error>"),
+            _ => Response::text(200, ""),
+        }
+    }
+
+    #[test]
+    fn results_sent_to_webhooks() {
+        let (at, got) = site(taker);
+        let html = "/forms/chromium/convert/html";
+        let quick = ["--webhook-retry-min-wait", "1ms", "--webhook-max-retry", "2"];
+        let s = server(&quick);
+        let sync = server(&[&quick[..], &["--webhook-enable-sync-mode"]].concat());
+        let events = format!("{at}/events");
+        let call = |s: &Arc<Server>, to: &str, parts: &[(&str, &str)]| {
+            got.lock().unwrap().clear();
+            let more = [("Gotenberg-Webhook-Url", to), ("Gotenberg-Webhook-Events-Url", events.as_str()), ("Gotenberg-Webhook-Method", "put"), ("Gotenberg-Webhook-Extra-Http-Headers", r#"{"X-Key":"1"}"#), ("Gotenberg-Output-Filename", "result")];
+            let r = send(s, html, &more, parts);
+            assert_eq!((r.status, r.body.len()), (204, 0), "{}", text(&r));
+            for _ in 0..500 {
+                if got.lock().unwrap().iter().any(|q| q.path == "/events") {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            let mut sent = std::mem::take(&mut *got.lock().unwrap());
+            let last = sent.pop().unwrap();
+            assert_eq!((last.method.as_str(), last.header("Content-Type"), last.header("X-Key"), last.header("Gotenberg-Trace")), ("POST", Some("application/json"), Some("1"), Some("t1")));
+            (sent, String::from_utf8(last.body).unwrap())
+        };
+        for s in [&s, &sync] {
+            let (sent, event) = call(s, &format!("{at}/upload?x=1"), &[]);
+            assert_eq!(sent.len(), 1);
+            let q = &sent[0];
+            assert_eq!((q.method.as_str(), q.path.as_str(), q.query.as_str(), q.header("Content-Type"), q.header("Content-Disposition"), q.header("X-Key")), ("PUT", "/upload", "x=1", Some("application/pdf"), Some("attachment; filename=\"result.pdf\""), Some("1")));
+            assert!(q.body.starts_with(b"%PDF") && q.header("Gotenberg-Version").is_some());
+            assert!(event.starts_with(r#"{"event":"webhook.success","correlationId":"t1","timestamp":"2"#), "{event}");
+        }
+        let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        for (to, parts, tries, want) in [
+            (format!("{at}/upload"), &[("paperSize", "A9")][..], 0, r#""error":{"status":400,"message":"Invalid form data: form field 'paperSize' is invalid (got 'A9'"#),
+            (format!("{at}/500"), &[], 3, "The webhook URL answered 500 Internal Server Error after 3 attempts"),
+            (format!("{at}/404"), &[], 1, "The webhook URL answered 404 Not Found after 1 attempt\""),
+            (format!("http://127.0.0.1:{port}/"), &[], 0, "The webhook URL could not be reached after 3 attempts: the connection was refused"),
+        ] {
+            let (sent, event) = call(&s, &to, parts);
+            assert!(sent.len() == tries && event.contains("webhook.error") && event.contains(want), "{} {event}", sent.len());
+        }
+
+        let (url, on) = ("Gotenberg-Webhook-Url", "Gotenberg-Webhook-Events-Url");
+        let upload = format!("{at}/upload");
+        let both = [(url, upload.as_str()), (on, events.as_str())];
+        let shut = server(&["--webhook-deny-private-ips"]);
+        let off = server(&["--webhook-disable"]);
+        for (s, path, headers, status, want) in [
+            (&s, html, &both[..1], 400, "The 'Gotenberg-Webhook-Events-Url' header is required with 'Gotenberg-Webhook-Url'"),
+            (&s, html, &both[1..], 400, "The 'Gotenberg-Webhook-Url' header is required with 'Gotenberg-Webhook-Events-Url'"),
+            (&s, html, &[(url, "x.com"), both[1]], 400, "Invalid 'Gotenberg-Webhook-Url' header: want an absolute URL with an http or https scheme and a host, such as https://example.com/upload"),
+            (&s, html, &[both[0], (on, "http://nope.invalid/")], 400, "Invalid 'Gotenberg-Webhook-Events-Url' header: the host 'nope.invalid' does not resolve"),
+            (&s, html, &[both[0], both[1], ("Gotenberg-Webhook-Method", "GET")], 400, "want POST, PUT or PATCH"),
+            (&s, html, &[both[0], both[1], ("Gotenberg-Webhook-Extra-Http-Headers", "[]")], 400, "want a JSON object"),
+            (&s, "/forms/pdf/info", &both, 400, "answers directly"),
+            (&shut, html, &both, 403, "Forbidden"),
+            (&off, html, &both, 400, "disabled on this instance"),
+        ] {
+            let r = send(s, path, headers, &[]);
+            assert!(r.status == status && text(&r).contains(want), "{want}: {} {}", r.status, text(&r));
+        }
+    }
+
+    #[test]
+    fn results_put_into_a_bucket() {
+        let (at, got) = site(taker);
+        let mut c = Config::default();
+        for (k, v) in [("log-level", "error"), ("s3-bucket", "bucket"), ("s3-endpoint", at.as_str())] {
+            c.set(k, v);
+        }
+        assert!(c.check().unwrap_err().contains("AWS_ACCESS_KEY_ID"));
+        c.1 .0.extend(HIDDEN.map(|n| (n, format!("{n}-value"))));
+        c.check().unwrap();
+        assert!(!format!("{c:?}").contains("-value"));
+        let s = Server::new(c);
+        let put = |s: &Arc<Server>, key: &str| send(s, "/forms/chromium/screenshot/html", &[("MuCraft-Bucket-Key", key), ("Gotenberg-Output-Filename", "shot")], &[]);
+        for (key, path, named) in [("a b/ж.png", "/bucket/a b/ж.png", "a b/ж.png"), ("/dir/", "/bucket/dir/shot.png", "dir/shot.png")] {
+            let r = put(&s, key);
+            assert_eq!((r.status, r.headers.iter().find(|h| h.0 == "MuCraft-Bucket-Key").map(|h| h.1.as_str())), (204, Some(named)), "{}", text(&r));
+            let q = got.lock().unwrap().pop().unwrap();
+            assert_eq!((q.method.as_str(), http::unescape(&q.path).as_str(), q.header("Content-Type"), q.header("x-amz-security-token")), ("PUT", path, Some("image/png"), Some("AWS_SESSION_TOKEN-value")));
+            let sign = q.header("Authorization").unwrap();
+            assert!(sign.starts_with("AWS4-HMAC-SHA256 Credential=AWS_ACCESS_KEY_ID-value/2") && sign.contains("/us-east-1/s3/aws4_request, SignedHeaders=content-type;host;x-amz-content-sha256;x-amz-date;x-amz-security-token, Signature="), "{sign}");
+        }
+        for (s, key, status, want) in [(&s, "no.pdf", 502, "The bucket answered 403 Forbidden: AccessDenied"), (&s, "../x", 400, "want a name"), (&s, "", 400, "want a name"), (&server(&[]), "a.pdf", 400, "this server has no bucket")] {
+            let r = put(s, key);
+            assert!(r.status == status && text(&r).contains(want), "{key}: {} {}", r.status, text(&r));
         }
     }
 

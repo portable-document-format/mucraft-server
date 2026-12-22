@@ -3,7 +3,7 @@
 use super::form::{field, invalid, Field, Form, Kind};
 use super::http::{Request, Response};
 use super::web::From;
-use super::{load, office, openapi, web, Fail, Server};
+use super::{load, office, openapi, send, web, Fail, Server};
 use crate::ops::{self, File, Stage};
 use crate::pdf::document::Document;
 use crate::util::json::Json;
@@ -39,7 +39,7 @@ pub fn own(from: From) -> &'static [Field] {
 type Answer = Result<Response, Fail>;
 
 /// The route of a request, for counting, and the answer.
-pub(super) fn dispatch(s: &Arc<Server>, q: Request, until: Instant) -> (String, Answer) {
+pub(super) fn dispatch(s: &Arc<Server>, q: Request, trace: &str, until: Instant) -> (String, Answer) {
     let root = s.config.get("api-root-path").trim_end_matches('/').to_string();
     let path = match q.path.strip_prefix(&root) {
         Some("") => "/".to_string(),
@@ -61,7 +61,7 @@ pub(super) fn dispatch(s: &Arc<Server>, q: Request, until: Instant) -> (String, 
         "/openapi.yaml" => get(Ok(Response::new(200, "application/yaml", openapi::yaml(s)))),
         "/debug" if off("api-enable-debug-route") => get(Ok(debug(s))),
         _ => {
-            let (route, a) = post(s, q, &path, until);
+            let (route, a) = post(s, q, &path, trace, until);
             return (route.unwrap_or_else(|| "none".into()), a);
         }
     };
@@ -86,7 +86,7 @@ fn debug(s: &Server) -> Response {
 }
 
 /// The routes that take a form.
-fn post(s: &Arc<Server>, q: Request, path: &str, until: Instant) -> (Option<String>, Answer) {
+fn post(s: &Arc<Server>, q: Request, path: &str, trace: &str, until: Instant) -> (Option<String>, Answer) {
     let on = |n: &str| !s.config.on(n);
     enum To {
         Web { from: From, picture: bool },
@@ -125,17 +125,25 @@ fn post(s: &Arc<Server>, q: Request, path: &str, until: Instant) -> (Option<Stri
     if !kind.trim().to_ascii_lowercase().starts_with("multipart/form-data") {
         return (route, Err(Fail(415, "The request must be multipart/form-data".into())));
     }
-    if q.header("Gotenberg-Webhook-Url").is_some() || q.header("Gotenberg-Webhook-Events-Url").is_some() {
-        return (route, Err(Fail(400, "Webhooks are not available on this server".into())));
-    }
+    let away = send::Hook::read(s, &q, trace).and_then(|h| Ok((h, send::Object::read(s, &q)?)));
+    let (hook, object) = match away {
+        Err(f) => return (route, Err(f)),
+        Ok((Some(_), Some(_))) => return (route, Err(Fail(400, format!("A result goes to a webhook or to the bucket: send the request without '{}' or without 'Gotenberg-Webhook-Url'", send::KEY)))),
+        Ok((h, o)) if (h.is_some() || o.is_some()) && matches!(to, To::Read(_)) => {
+            let name = if h.is_some() { "Gotenberg-Webhook-Url" } else { send::KEY };
+            return (route, Err(Fail(400, format!("The route '{}' answers directly: send the request without '{name}'", q.path))));
+        }
+        Ok(a) => a,
+    };
     let name = q.header("Gotenberg-Output-Filename").filter(|n| !n.trim().is_empty()).map(|n| n.to_string());
     let gate = match to {
         To::Web { .. } => &s.web,
         To::Office => &s.office,
         _ => &s.pdf,
-    };
+    }
+    .clone();
     let me = s.clone();
-    let a = s.work(gate, until, move || {
+    let work = move || {
         let mut form = Form::parse(&kind, &q.body).map_err(|e| Fail(400, format!("Invalid form data: {e}")))?;
         drop(q);
         crate::util::net::set_rules(load::rules(&me.config, "pdf"));
@@ -188,7 +196,17 @@ fn post(s: &Arc<Server>, q: Request, path: &str, until: Instant) -> (Option<Stri
                 tell(what, &form)
             }
         }
-    });
+    };
+    let a = match hook {
+        Some(h) => {
+            let me = s.clone();
+            h.run(s, move || me.work(&gate, until, work))
+        }
+        None => s.work(&gate, until, work).and_then(|r| match object {
+            Some(o) => o.put(s, r, until),
+            None => Ok(r),
+        }),
+    };
     (route, a)
 }
 
