@@ -13,6 +13,7 @@ mod web;
 
 use crate::js::regex::Regex;
 use crate::util::json::Json;
+use crate::util::net::Cache;
 use http::{Bad, Request, Response};
 use std::collections::BTreeMap;
 use std::io::{BufReader, Write};
@@ -50,6 +51,7 @@ pub const FLAGS: &[(&str, &str, &str)] = &[
     ("chromium-deny-list", "", "web pages do not load what one of these matches"),
     ("chromium-deny-private-ips", "false", "web pages load nothing from private networks"),
     ("chromium-deny-public-ips", "false", "web pages load nothing from the internet"),
+    ("chromium-cache-limit", "64MB", "how much of what web pages load is kept to be used again (64MB; 0: nothing)"),
     ("libreoffice-max-concurrency", "", "how many office documents at a time (one for each core)"),
     ("libreoffice-max-queue-size", "0", "how many may wait (0: any number)"),
     ("libreoffice-disable-routes", "false", "without the route for office documents"),
@@ -146,6 +148,7 @@ impl Config {
                 "api-port" if v.parse::<u16>().is_err() => return bad(n, "a port"),
                 "api-timeout" | "gotenberg-graceful-shutdown-duration" | "webhook-client-timeout" | "webhook-retry-min-wait" | "webhook-retry-max-wait" if form::time(v).is_none_or(|t| t > 1e6) => return bad(n, "a time such as 30s"),
                 "api-body-limit" if !v.is_empty() && size(v).is_none() => return bad(n, "a size such as 100MB"),
+                "chromium-cache-limit" if v != "0" && size(v).is_none() => return bad(n, "a size such as 64MB, or 0"),
                 "s3-endpoint" if !v.is_empty() => {
                     if let Err(w) = load::address(v, "https://minio.example.com") {
                         return Err(format!("--{n}: {w}"));
@@ -305,6 +308,8 @@ pub struct Server {
     web: Arc<Gate>,
     office: Arc<Gate>,
     pdf: Arc<Gate>,
+    /// What web pages have loaded.
+    cache: Option<Arc<Cache>>,
     auth: auth::Auth,
     counts: Counts,
     ending: AtomicBool,
@@ -333,6 +338,7 @@ impl Server {
             web: Gate::new("chromium", &config),
             office: Gate::new("libreoffice", &config),
             pdf: Gate::new("pdf", &config),
+            cache: size(config.get("chromium-cache-limit")).map(|n| Arc::new(Cache::new(n))),
             config,
             auth: auth::Auth::default(),
             counts: Counts::default(),
@@ -683,7 +689,7 @@ mod tests {
         let r = get(&s, "GET", "/api/forms/pdf/merge");
         assert_eq!((r.status, text(&r).as_str()), (405, "The route '/api/forms/pdf/merge' does not accept the GET method. Use one of: OPTIONS, POST"));
         assert_eq!(get(&server(&[]), "GET", "/debug").status, 404);
-        for bad in [&["--api-port", "x"][..], &["--nope"], &["--api-timeout", "5"], &["--chromium-max-concurrency", "0"]] {
+        for bad in [&["--api-port", "x"][..], &["--nope"], &["--api-timeout", "5"], &["--chromium-max-concurrency", "0"], &["--chromium-cache-limit", "much"]] {
             assert!(Config::read(&bad.iter().map(|s| s.to_string()).collect::<Vec<_>>()).is_err(), "{bad:?}");
         }
     }

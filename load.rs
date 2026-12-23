@@ -148,6 +148,7 @@ impl<'a> Files<'a> {
     pub fn new(s: &Server, form: &'a Form, until: Instant) -> Result<Files<'a>, Fail> {
         let mut loader = Loader::new(rules(&s.config, "chromium"), until.saturating_duration_since(Instant::now()));
         loader.most = 256 << 20;
+        loader.cache = s.cache.clone();
         loader.headers = headers(form)?;
         loader.cookies = Mutex::new(cookies(form)?);
         if let Some(a) = form.text("userAgent") {
@@ -245,7 +246,7 @@ impl<'a> Files<'a> {
     pub fn get(&self, name: &str) -> Option<Vec<u8>> {
         if let Ok(url) = Url::parse(name) {
             let known = self.got.lock().unwrap_or_else(|e| e.into_inner()).get(&url.to_string()).cloned();
-            return known.unwrap_or_else(|| self.take(&url, self.loader.get(&url))).map(|d| d.to_vec());
+            return known.unwrap_or_else(|| self.take(&url, self.loader.part(&url))).map(|d| d.to_vec());
         }
         let found = if name.contains("://") || name.starts_with("//") { None } else { self.form.file(name.rsplit(['/', '\\']).next().unwrap_or("")) };
         if found.is_none() {
