@@ -2,7 +2,7 @@
 //! their fields.
 
 use crate::formats::zip::Zip;
-use crate::ops::{length, File};
+use crate::ops::{length, truth, File};
 use crate::util::json::Json;
 
 /// What a field takes.
@@ -201,7 +201,7 @@ impl Form {
             }
             let (right, want) = match f.kind {
                 Kind::Text => (true, ""),
-                Kind::Flag => (matches!(v.as_str(), "true" | "false"), "true or false"),
+                Kind::Flag => (truth(v).is_some(), "true or false"),
                 Kind::Number => (number(v).is_some(), "a number"),
                 Kind::Integer => (v.trim().parse::<i64>().is_ok(), "an integer"),
                 Kind::Length => (length(&Json::from(v.as_str())).is_some_and(|l| l >= 0.0), "a length such as 8.5in, 21cm or 595pt"),
@@ -221,7 +221,7 @@ impl Form {
     }
 
     pub fn flag(&self, name: &str, usual: bool) -> bool {
-        self.text(name).map_or(usual, |v| v == "true")
+        self.text(name).and_then(truth).unwrap_or(usual)
     }
 
     pub fn number(&self, name: &str) -> Option<f64> {
@@ -317,10 +317,10 @@ mod tests {
     fn values() {
         let fields = [field("n", Kind::Number, ""), field("f", Kind::Flag, ""), field("l", Kind::Length, ""), field("t", Kind::Time, "")];
         let form = |k: &str, v: &str| Form { fields: vec![(k.into(), v.into())], files: vec![] };
-        for (k, v) in [("n", "1.5"), ("f", "true"), ("l", "2cm"), ("t", "1m30s"), ("t", "500ms"), ("n", "")] {
+        for (k, v) in [("n", "1.5"), ("f", "true"), ("f", "False"), ("l", "2cm"), ("t", "1m30s"), ("t", "500ms"), ("n", "")] {
             assert!(form(k, v).check(&[&fields]).is_ok(), "{k} {v}");
         }
-        for (k, v) in [("n", "x"), ("f", "1"), ("l", "-1"), ("t", "5"), ("t", "s")] {
+        for (k, v) in [("n", "x"), ("f", "yes"), ("l", "-1"), ("t", "5"), ("t", "s")] {
             assert!(form(k, v).check(&[&fields]).unwrap_err().contains(&format!("'{k}' is invalid (got '{v}'")), "{k} {v}");
         }
         assert!(form("z", "").check(&[&fields]).unwrap_err().contains("unknown"));

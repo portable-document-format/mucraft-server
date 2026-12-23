@@ -127,7 +127,7 @@ impl Hook {
     fn call(&self, s: &Server, method: &str, url: &Url, kind: Headers, body: &[u8]) -> (Result<Answer, Trouble>, usize) {
         let mut headers = kind;
         headers.push((s.config.get("api-correlation-id-header").into(), self.trace.clone()));
-        headers.push(("Gotenberg-Version".into(), env!("CARGO_PKG_VERSION").into()));
+        headers.push(("Gotenberg-Version".into(), super::routes::VERSION.into()));
         headers.extend(self.headers.iter().cloned());
         let time = |n: &str| s.config.seconds(&format!("webhook-{n}"));
         insist(s, "webhook", (time("retry-min-wait"), time("retry-max-wait")), None, &|| {

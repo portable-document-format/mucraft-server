@@ -421,7 +421,7 @@ impl Server {
             return r.with("WWW-Authenticate", auth::challenge(&self.config));
         }
         // Nobody learns the version without having signed in.
-        if auth::on(&self.config) && matches!(r.status, 404 | 405) { r } else { r.with("Gotenberg-Version", env!("CARGO_PKG_VERSION")) }
+        if auth::on(&self.config) && matches!(r.status, 404 | 405) { r } else { r.with("Gotenberg-Version", routes::VERSION) }
     }
 
     pub(crate) fn metrics(&self) -> String {
@@ -654,7 +654,7 @@ mod tests {
         let s = server(&["--api-root-path", "/api/", "--api-enable-debug-route"]);
         assert_eq!(get(&s, "GET", "/").status, 404);
         assert_eq!((get(&s, "GET", "/api/").status, get(&s, "GET", "/api").status, get(&s, "POST", "/api/version").status), (200, 200, 405));
-        assert_eq!(text(&get(&s, "GET", "/api/version")), env!("CARGO_PKG_VERSION"));
+        assert_eq!(text(&get(&s, "GET", "/api/version")), routes::VERSION);
         assert!(text(&get(&s, "GET", "/api/health")).starts_with("{\"status\":\"up\""));
         assert!(text(&get(&s, "GET", "/api/debug")).contains("\"api-timeout\":\"30s\""));
         assert!(text(&get(&s, "GET", "/api/metrics")).contains("mucraft_requests_total{route=\"/version\",status=\"200\"} 1"));
@@ -677,8 +677,10 @@ mod tests {
         assert_eq!((d.page_count(), d.page(0).unwrap().size(), ops_title(&d)), (2, (612.0, 792.0), "T".into()));
         assert!(!d.catalog().contains(b"Outlines"));
         assert!(crate::text::extract_text(&d.page(1).unwrap()).trim_end().ends_with('2'));
-        let d = pdf(&post(&s, html, &[("paperSize", "a5"), ("landscape", "true"), ("nativeBookmarks", "true"), ("nativePages", "2"), ("marginTop", "1cm")], files));
-        assert_eq!((d.page_count(), d.page(0).unwrap().size().0.round(), d.catalog().contains(b"Outlines")), (1, 595.0, true));
+        let d = pdf(&post(&s, html, &[("paperSize", "a5"), ("landscape", "True"), ("nativeBookmarks", "true"), ("nativePages", "2-7"), ("marginTop", "1cm")], files));
+        assert_eq!((d.page_count(), d.page(0).unwrap().size(), d.catalog().contains(b"Outlines")), (1, (595.92, 420.0), true));
+        let css = [("index.html", &b"<style>@page{size:A4}</style>x"[..])];
+        assert_eq!(pdf(&post(&s, html, &[("preferCssPageSize", "true")], &css)).page(0).unwrap().size(), (594.96, 841.92));
         for (k, v, want) in [("paperSize", "A9", "form field 'paperSize' is invalid (got 'A9', want A0"), ("landscape", "foo", "(got 'foo', want true or false)"), ("scale", "3", "0.1 to 2"), ("nativePages", "9", "past the last page"), ("nope", "1", "'nope' is unknown"), ("stages", "[{\"op\":\"x\"}]", "form field 'stages' is invalid: stage 0"), ("waitForExpression", "a b", "form field 'waitForExpression' is invalid (got 'a b': SyntaxError"), ("failOnConsoleMessageTypes", "[\"x\"]", "a JSON list of log")] {
             let r = post(&s, html, &[(k, v)], files);
             assert!(r.status == 400 && text(&r).contains(want), "{k}: {} {}", r.status, text(&r));
@@ -1038,7 +1040,7 @@ mod tests {
         c.write_all(b"\r\n0\r\n\r\n").unwrap();
         let mut all = String::new();
         c.read_to_string(&mut all).unwrap();
-        assert!(all.contains(&format!("\r\n\r\n{}HTTP/1.1 200", env!("CARGO_PKG_VERSION"))) && all.ends_with("\"signed\":false}}"), "{all}");
+        assert!(all.contains(&format!("\r\n\r\n{}HTTP/1.1 200", routes::VERSION)) && all.ends_with("\"signed\":false}}"), "{all}");
         // A place is taken: one waits until its time is over, the next is
         // sent away.
         let place = s.pdf.enter(Instant::now()).unwrap();

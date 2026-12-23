@@ -5,7 +5,7 @@ use super::load::{address, Files};
 use super::{Fail, Server};
 use crate::codec::{jpeg, webp};
 use crate::formats::web::script::Rules;
-use crate::formats::web::{open_live, WebDocument};
+use crate::formats::web::{open_live, sheet, WebDocument};
 use crate::formats::{html, markdown, AnyDocument, Flow, PagedDocument};
 use crate::ops::{paper, select};
 use crate::output::raster::{encode, Colors, Format};
@@ -218,7 +218,14 @@ pub fn some_pages(form: &Form, count: usize) -> Result<Vec<usize>, Fail> {
     match form.text("nativePages") {
         None => Ok((0..count).collect()),
         Some(v) => {
-            let mut p = select::pages(&v.replace(' ', ""), count).map_err(|e| Fail(400, format!("Invalid form data: form field 'nativePages' is invalid (got '{v}'): {e}")))?;
+            // A range may go on past the end.
+            let v = v.replace(' ', "");
+            let ends = |p: &str| match p.split_once('-').map(|(a, b)| (a.parse::<usize>(), b.parse::<usize>())) {
+                Some((Ok(a), Ok(b))) if (1..=count).contains(&a) && b > count => format!("{a}-{count}"),
+                _ => p.to_string(),
+            };
+            let known = v.split(',').map(ends).collect::<Vec<_>>().join(",");
+            let mut p = select::pages(&known, count).map_err(|e| Fail(400, format!("Invalid form data: form field 'nativePages' is invalid (got '{v}'): {e}")))?;
             p.sort_unstable();
             p.dedup();
             Ok(p)
@@ -238,12 +245,14 @@ pub fn print(s: &Arc<Server>, form: &Form, from: From, until: Instant) -> Result
     if size.0 < 3.0 || size.1 < 3.0 || size.0 > 14_400.0 || size.1 > 14_400.0 {
         return Err(Fail(400, "Invalid form data: a page has from 3 to 14400 points each way".into()));
     }
+    // Chromium takes whole points for the paper.
+    size = (sheet(size.0.ceil()), sheet(size.1.ceil()));
     flow.size = Some(size);
     flow.margin = ["marginTop", "marginRight", "marginBottom", "marginLeft"].map(|n| Some(form.length(n).unwrap_or(0.39 * 72.0)));
     if flow.margin[1].unwrap_or(0.0) + flow.margin[3].unwrap_or(0.0) >= size.0 || flow.margin[0].unwrap_or(0.0) + flow.margin[2].unwrap_or(0.0) >= size.1 {
         return Err(Fail(400, "Invalid form data: the margins leave no room on the paper".into()));
     }
-    (flow.prefer_css, flow.css_turns) = (form.flag("preferCssPageSize", false), true);
+    (flow.prefer_css, flow.chromium) = (form.flag("preferCssPageSize", false), true);
     if let Some(k) = form.number("scale") {
         if !(0.1..=2.0).contains(&k) {
             return Err(Fail(400, invalid("scale", form.text("scale").unwrap_or(""), "a number from 0.1 to 2")));

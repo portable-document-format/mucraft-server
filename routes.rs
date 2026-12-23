@@ -10,6 +10,10 @@ use crate::util::json::Json;
 use std::sync::Arc;
 use std::time::Instant;
 
+/// The Gotenberg whose routes and fields these are: clients ask for it to know what they may send.
+/// `/` and `/debug` tell the version of this program.
+pub const VERSION: &str = "9.14.0";
+
 /// Fields that every route with a form takes.
 pub const COMMON: &[Field] = &[field("downloadFrom", Kind::List, "files to download first: [{\"url\": …, \"extraHttpHeaders\": {…}, \"filename\": …}]")];
 
@@ -64,9 +68,9 @@ pub(super) fn dispatch(s: &Arc<Server>, q: Request, trace: &str, until: Instant)
     };
     let off = |n: &str| s.config.on(n);
     let system = match path.as_str() {
-        "/" => get(Ok(Response::new(200, "text/html; charset=UTF-8", "Hey, MuCraft has no UI, it's an API. Its routes are those of Gotenberg 9; <a href=\"openapi.yaml\">openapi.yaml</a> describes them."))),
+        "/" => get(Ok(Response::new(200, "text/html; charset=UTF-8", concat!("Hey, MuCraft ", env!("CARGO_PKG_VERSION"), " has no UI, it's an API. Its routes are those of Gotenberg 9; <a href=\"openapi.yaml\">openapi.yaml</a> describes them.")))),
         "/health" => get(Ok(health())),
-        "/version" => get(Ok(Response::text(200, env!("CARGO_PKG_VERSION")))),
+        "/version" => get(Ok(Response::text(200, VERSION))),
         "/metrics" | "/prometheus/metrics" => get(Ok(Response::new(200, "text/plain; version=0.0.4; charset=utf-8", s.metrics()))),
         "/openapi.yaml" => get(Ok(Response::new(200, "application/yaml", openapi::yaml(s)))),
         "/debug" if off("api-enable-debug-route") => get(Ok(debug(s))),
