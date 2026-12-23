@@ -447,6 +447,7 @@ impl Server {
     /// [`end`](Self::end) is called.
     pub fn serve(self: &Arc<Self>, listener: TcpListener) -> std::io::Result<()> {
         listener.set_nonblocking(false)?;
+        many_may_wait(&listener);
         let here = listener.local_addr()?;
         signals::watch();
         {
@@ -473,7 +474,7 @@ impl Server {
                 break;
             }
             let Ok(c) = c else { continue };
-            if self.connections.load(Ordering::Relaxed) >= 4096 {
+            if self.connections.load(Ordering::Relaxed) >= MOST_CONNECTIONS {
                 let _ = Response::text(503, "There are too many connections. Retry shortly").write(&mut &c, false, false);
                 continue;
             }
@@ -539,6 +540,25 @@ impl Server {
         }
     }
 }
+
+/// The most connections at a time, and how many more may wait for one.
+const MOST_CONNECTIONS: usize = 4096;
+
+/// Makes room for connections that come at once: std lets 128 wait, and the
+/// system drops the others.
+#[cfg(unix)]
+fn many_may_wait(l: &TcpListener) {
+    use std::os::fd::AsRawFd;
+    extern "C" {
+        fn listen(socket: i32, waiting: i32) -> i32;
+    }
+    // SAFETY: a socket that listens may be told so again, with another
+    // number. If that fails the old one stays.
+    unsafe { listen(l.as_raw_fd(), MOST_CONNECTIONS as i32) };
+}
+
+#[cfg(not(unix))]
+fn many_may_wait(_: &TcpListener) {}
 
 /// Reads what is still coming, or the answer would get lost.
 fn rest(c: &TcpStream, r: &mut impl std::io::Read) {
