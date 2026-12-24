@@ -2,14 +2,14 @@
 
 use super::form::{field, invalid, Field, Form, Kind};
 use super::{Fail, Server};
-use crate::formats::office::locale;
-use crate::formats::{AnyDocument, FieldKind, Flow, PagedDocument};
-use crate::ops::{self, paper, File, Stage};
-use crate::util::json::Json;
-use crate::pdf::document::Document;
-use crate::pdf::edit::Edit;
-use crate::pdf::lossy::{self, Loss, Usage};
-use crate::pdf::object::{Dict, Object};
+use mucraft::formats::office::locale;
+use mucraft::formats::{AnyDocument, FieldKind, Flow, PagedDocument};
+use mucraft::ops::{self, paper, File, Stage};
+use mucraft::util::json::Json;
+use mucraft::pdf::document::Document;
+use mucraft::pdf::edit::Edit;
+use mucraft::pdf::lossy::{self, Loss, Usage};
+use mucraft::pdf::object::{Dict, Object};
 use std::sync::Arc;
 
 pub const FIELDS: &[Field] = &[
@@ -90,7 +90,7 @@ pub fn convert(s: &Arc<Server>, form: &Form, used: &[String]) -> Result<Vec<File
     }
     let flow = flow(form)?;
     let after = after(form)?;
-    crate::codec::par_map(&list, |f| one(s, form, f, &flow, &after)).into_iter().collect()
+    mucraft::codec::par_map(&list, |f| one(s, form, f, &flow, &after)).into_iter().collect()
 }
 
 fn flow(form: &Form) -> Result<Flow, Fail> {
@@ -142,11 +142,11 @@ fn after(form: &Form) -> Result<Vec<Stage>, Fail> {
     let mut s = Stage::new("stamp-text")
         .with("text", text)
         .with("position", "center")
-        .with("opacity", crate::util::json::Json::Num(0.5))
-        .with("fontSize", crate::util::json::Json::Num(size))
+        .with("opacity", mucraft::util::json::Json::Num(0.5))
+        .with("fontSize", mucraft::util::json::Json::Num(size))
         .with("color", form.text("nativeWatermarkColor").filter(|_| !tile).unwrap_or("#7ffe7f"))
         .with("font", form.text("nativeWatermarkFont").filter(|_| !tile).unwrap_or("Helvetica"))
-        .with("rotation", crate::util::json::Json::Num(form.number("nativeWatermarkRotation").filter(|_| !tile).unwrap_or(45.0)));
+        .with("rotation", mucraft::util::json::Json::Num(form.number("nativeWatermarkRotation").filter(|_| !tile).unwrap_or(45.0)));
     if tile {
         s = s.with("tile", true).with("gap", 60);
     }
@@ -173,7 +173,7 @@ fn one(s: &Arc<Server>, form: &Form, f: &File, flow: &Flow, after: &[Stage]) -> 
     }
     let pages = super::web::some_pages(form, doc.page_count())?;
     let mut out = Vec::new();
-    crate::output::write_pdf(&doc, &pages, &mut out).map_err(|e| bad(e.to_string()))?;
+    mucraft::output::write_pdf(&doc, &pages, &mut out).map_err(|e| bad(e.to_string()))?;
     if let AnyDocument::Other(d) = &doc {
         out = fields(d.as_ref(), &pages, form.flag("allowDuplicateFieldNames", false), out).map_err(bad)?;
     }
@@ -297,7 +297,7 @@ fn dressed(form: &Form, f: &File, data: Vec<u8>) -> Result<Vec<u8>, String> {
         targets(&doc, &mut e);
     }
     viewer(form, &doc, &mut e)?;
-    let out = e.rewrite(crate::pdf::writer::WriteOptions { object_streams: true, ..Default::default() }).map_err(|e| e.to_string())?.into_vec();
+    let out = e.rewrite(mucraft::pdf::writer::WriteOptions { object_streams: true, ..Default::default() }).map_err(|e| e.to_string())?.into_vec();
     if !attach {
         return Ok(out);
     }

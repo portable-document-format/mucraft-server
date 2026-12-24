@@ -3,16 +3,16 @@
 use super::form::{field, invalid, time, Field, Form, Kind};
 use super::load::{address, Files};
 use super::{Fail, Server};
-use crate::codec::{jpeg, webp};
-use crate::formats::web::script::Rules;
-use crate::formats::web::{open_live, sheet, WebDocument};
-use crate::formats::{html, markdown, AnyDocument, Flow, PagedDocument};
-use crate::ops::{paper, select};
-use crate::output::raster::{encode, Colors, Format};
-use crate::raster::pixmap::Pixmap;
-use crate::render::RenderOptions;
-use crate::util::json::Json;
-use crate::util::net::Url;
+use mucraft::codec::{jpeg, webp};
+use mucraft::formats::web::script::Rules;
+use mucraft::formats::web::{open_live, sheet, WebDocument};
+use mucraft::formats::{html, markdown, AnyDocument, Flow, PagedDocument};
+use mucraft::ops::{paper, select};
+use mucraft::output::raster::{encode, Colors, Format};
+use mucraft::raster::pixmap::Pixmap;
+use mucraft::render::RenderOptions;
+use mucraft::util::json::Json;
+use mucraft::util::net::Url;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -111,7 +111,7 @@ fn source(form: &Form, from: From) -> Result<Page, Fail> {
         let name = call.strip_prefix("toHTML").map(|n| n.trim().trim_matches(['"', '`', '\'']));
         let Some(name) = name else { return Err(Fail(400, format!("Invalid form data: 'index.html' has '{{{{ {call} }}}}', want '{{{{ toHTML \"file.md\" }}}}'"))) };
         let f = form.file(name).ok_or_else(|| Fail(400, format!("Invalid form data: 'index.html' names the Markdown file '{name}', which was not uploaded")))?;
-        out.push_str(&harmless(&markdown::fragment(&crate::formats::office::plain::decode(&f.data))));
+        out.push_str(&harmless(&markdown::fragment(&mucraft::formats::office::plain::decode(&f.data))));
         rest = &after[end + 2..];
     }
     out.push_str(rest);
@@ -270,7 +270,7 @@ pub fn print(s: &Arc<Server>, form: &Form, from: From, until: Instant) -> Result
     let doc = open(s, form, page, &flow, (800.0, 600.0), until)?;
     let pages = some_pages(form, doc.page_count())?;
     let mut out = Vec::new();
-    crate::output::write_pdf(&AnyDocument::Other(Box::new(doc)), &pages, &mut out).map_err(|e| Fail(500, e.to_string()))?;
+    mucraft::output::write_pdf(&AnyDocument::Other(Box::new(doc)), &pages, &mut out).map_err(|e| Fail(500, e.to_string()))?;
     Ok(out)
 }
 
@@ -331,7 +331,7 @@ fn cut(p: &Pixmap, r: [f32; 4]) -> Pixmap {
     let x0 = (r[0].floor() as i32).clamp(0, p.w - 1);
     let y0 = (r[1].floor() as i32).clamp(0, p.h - 1);
     let (x1, y1) = ((r[2].ceil() as i32).clamp(x0 + 1, p.w), (r[3].ceil() as i32).clamp(y0 + 1, p.h));
-    let mut q = Pixmap::new(crate::geom::IRect { x0: 0, y0: 0, x1: x1 - x0, y1: y1 - y0 }, p.n, p.alpha);
+    let mut q = Pixmap::new(mucraft::geom::IRect { x0: 0, y0: 0, x1: x1 - x0, y1: y1 - y0 }, p.n, p.alpha);
     let row = p.w as usize * p.n;
     let wide = (x1 - x0) as usize * p.n;
     for (y, o) in q.data.chunks_exact_mut(wide).enumerate() {

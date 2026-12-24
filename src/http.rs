@@ -133,25 +133,7 @@ pub fn read(r: &mut impl BufRead, most: usize, go: &mut dyn FnMut(&Request, bool
     Ok(q)
 }
 
-/// Text with `%20` and the like.
-pub fn unescape(s: &str) -> String {
-    let b = s.as_bytes();
-    let mut out = Vec::with_capacity(b.len());
-    let mut i = 0;
-    while i < b.len() {
-        match s.get(i + 1..i + 3).filter(|_| b[i] == b'%').and_then(|h| u8::from_str_radix(h, 16).ok()) {
-            Some(v) => {
-                out.push(v);
-                i += 3;
-            }
-            None => {
-                out.push(b[i]);
-                i += 1;
-            }
-        }
-    }
-    String::from_utf8_lossy(&out).into_owned()
-}
+pub use mucraft::util::net::unescape;
 
 #[derive(Clone, Debug)]
 pub struct Response {

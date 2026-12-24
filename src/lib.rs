@@ -11,10 +11,10 @@ mod routes;
 mod send;
 mod web;
 
-use crate::js::regex::Regex;
-use crate::util::json::Json;
-use crate::util::net::Cache;
-use crate::util::stop;
+use mucraft::js::regex::Regex;
+use mucraft::util::json::Json;
+use mucraft::util::net::Cache;
+use mucraft::util::stop;
 use http::{Bad, Request, Response};
 use std::collections::BTreeMap;
 use std::io::{BufReader, Write};
@@ -121,10 +121,10 @@ impl Config {
         let mut given_before = std::collections::BTreeSet::new();
         let mut it = args.iter().peekable();
         while let Some(a) = it.next() {
-            let given = a.strip_prefix("--").ok_or_else(|| format!("{a} is no setting; see mucraft serve --help"))?;
+            let given = a.strip_prefix("--").ok_or_else(|| format!("{a} is no setting; see mucraft-server --help"))?;
             let (name, value) = given.split_once('=').map_or((given, None), |(n, v)| (n, Some(v.to_string())));
             let name = if name == "port" { "api-port" } else { name };
-            let f = FLAGS.iter().find(|f| f.0 == name).ok_or_else(|| format!("there is no setting --{name}; see mucraft serve --help"))?;
+            let f = FLAGS.iter().find(|f| f.0 == name).ok_or_else(|| format!("there is no setting --{name}; see mucraft-server --help"))?;
             let value = match value {
                 Some(v) => v,
                 None if matches!(f.1, "true" | "false") => match it.peek() {
@@ -320,7 +320,7 @@ pub struct Server {
 
 /// A random name (UUID, version 4).
 pub(crate) fn uuid() -> String {
-    let mut b = crate::crypt::random_bytes(16);
+    let mut b = mucraft::crypt::random_bytes(16);
     b[6] = b[6] & 0x0F | 0x40;
     b[8] = b[8] & 0x3F | 0x80;
     let h: String = b.iter().map(|b| format!("{b:02x}")).collect();
@@ -330,7 +330,7 @@ pub(crate) fn uuid() -> String {
 /// The time as RFC 3339 has it.
 pub(crate) fn now() -> String {
     let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
-    let (y, mo, d, h, mi, s) = crate::crypt::x509::civil(t.as_secs() as i64);
+    let (y, mo, d, h, mi, s) = mucraft::crypt::x509::civil(t.as_secs() as i64);
     format!("{y:04}-{mo:02}-{d:02}T{h:02}:{mi:02}:{s:02}.{:09}Z", t.subsec_nanos())
 }
 
@@ -639,8 +639,8 @@ mod signals {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ops::File;
-    use crate::pdf::document::Document;
+    use mucraft::ops::File;
+    use mucraft::pdf::document::Document;
     use std::io::Read;
 
     fn server(args: &[&str]) -> Arc<Server> {
@@ -710,7 +710,7 @@ mod tests {
         let d = pdf(&post(&s, html, &[], files));
         assert_eq!((d.page_count(), d.page(0).unwrap().size(), ops_title(&d)), (2, (612.0, 792.0), "T".into()));
         assert!(!d.catalog().contains(b"Outlines"));
-        assert!(crate::text::extract_text(&d.page(1).unwrap()).trim_end().ends_with('2'));
+        assert!(mucraft::text::extract_text(&d.page(1).unwrap()).trim_end().ends_with('2'));
         let d = pdf(&post(&s, html, &[("paperSize", "a5"), ("landscape", "True"), ("nativeBookmarks", "true"), ("nativePages", "2-7"), ("marginTop", "1cm")], files));
         assert_eq!((d.page_count(), d.page(0).unwrap().size(), d.catalog().contains(b"Outlines")), (1, (595.92, 420.0), true));
         let css = [("index.html", &b"<style>@page{size:A4}</style>x"[..])];
@@ -731,7 +731,7 @@ mod tests {
         let made: &[(&str, &[u8])] = &[("index.html", page), ("n.txt", b"later")];
         for (k, v, status, want) in [("landscape", "true", 200, ""), ("waitDelay", "5s", 200, "made later"), ("waitForExpression", "window.ready", 200, "made later"), ("waitForExpression", "window.never", 503, "waitForExpression"), ("waitForWindowStatus", "x", 503, "waitForWindowStatus")] {
             let r = post(&s, html, &[(k, v)], made);
-            let t = if status == 200 { crate::text::extract_text(&pdf(&r).page(0).unwrap()) } else { text(&r) };
+            let t = if status == 200 { mucraft::text::extract_text(&pdf(&r).page(0).unwrap()) } else { text(&r) };
             assert!(r.status == status && (if want.is_empty() { t.trim().is_empty() } else { t.contains(want) }), "{k}: {} {t}", r.status);
         }
         for (k, v, want) in [("failOnConsoleExceptions", "true", "ReferenceError: no is not defined"), ("failOnConsoleMessageTypes", "[\"error\"]", "error: odd")] {
@@ -744,10 +744,10 @@ mod tests {
         let stamp = post(&s, html, &[], &[("index.html", b"<p>STAMP</p>")]).body;
         more.push(("s.pdf", &stamp));
         let d = pdf(&post(&s, html, &[("stages", stages)], &more));
-        assert!(d.page_count() == 1 && crate::text::extract_text(&d.page(0).unwrap()).contains("STAMP"));
+        assert!(d.page_count() == 1 && mucraft::text::extract_text(&d.page(0).unwrap()).contains("STAMP"));
 
         let r = post(&s, "/forms/chromium/convert/markdown", &[], &[("index.html", b"<body>{{ toHTML \"a.md\" }}</body>"), ("a.md", "# Сарлавҳа\n<script>x</script>\n\n**b**".as_bytes())]);
-        let t = crate::text::extract_text(&pdf(&r).page(0).unwrap());
+        let t = mucraft::text::extract_text(&pdf(&r).page(0).unwrap());
         assert!(t.contains("Сарлавҳа") && !t.contains("script"), "{t}");
         let r = post(&s, "/forms/chromium/convert/markdown", &[], &[("index.html", b"{{ toHTML \"b.md\" }}")]);
         assert!(r.status == 400 && text(&r).contains("b.md"));
@@ -755,7 +755,7 @@ mod tests {
         let shot = "/forms/chromium/screenshot/html";
         let size = |r: Response| {
             assert_eq!(r.status, 200, "{}", text(&r));
-            let p = crate::codec::png::decode_png(&r.body).unwrap();
+            let p = mucraft::codec::png::decode_png(&r.body).unwrap();
             (p.width, p.height)
         };
         assert_eq!(size(post(&s, shot, &[], files)), (800, 600));
@@ -921,7 +921,7 @@ mod tests {
         let page = url("/page");
         let r = post(&s, print, &[("url", &page), ("cookies", r#"[{"name":"a","value":"b","domain":"127.0.0.1"},{"name":"c","value":"d","domain":"other.example"}]"#), ("extraHttpHeaders", r#"{"X-All":"1","X-Css":"2;scope=\\.css(\\?|$)"}"#), ("userAgent", "me")], &[("footer.html", b"<p class=url style='font-size: 9px'></p>")]);
         let d = pdf(&r);
-        let text = |n: usize| crate::text::extract_text(&d.page(n).unwrap());
+        let text = |n: usize| mucraft::text::extract_text(&d.page(n).unwrap());
         assert_eq!((d.page_count(), ops_title(&d).as_str()), (2, "Сайт"));
         assert!(text(0).contains("Привет") && text(1).contains("two") && text(1).contains(&url("/dir/page.html?x=1")), "{}", text(1));
         let first = d.page(0).unwrap();
@@ -939,9 +939,9 @@ mod tests {
             assert_eq!((one("/more/u.svg").header("User-Agent"), one("/dir/gone.png").method.as_str()), (Some("me"), "GET"));
         }
         let shot = post(&s, "/forms/chromium/screenshot/url", &[("url", &url("/p.svg")), ("width", "20"), ("height", "20"), ("clip", "true")], &[]);
-        let p = crate::codec::png::decode_png(&shot.body).unwrap();
+        let p = mucraft::codec::png::decode_png(&shot.body).unwrap();
         assert_eq!((p.width, p.height), (20, 20));
-        assert!(crate::text::extract_text(&pdf(&post(&s, print, &[("url", &url("/plain"))], &[])).page(0).unwrap()).contains("a <b> c"));
+        assert!(mucraft::text::extract_text(&pdf(&post(&s, print, &[("url", &url("/plain"))], &[])).page(0).unwrap()).contains("a <b> c"));
         // Files of the form next to those of a site.
         let html = format!("<link rel=stylesheet href='{at}/s.css'><img src=x.svg><h2>one</h2><h2>two</h2>");
         assert_eq!(pdf(&post(&s, "/forms/chromium/convert/html", &[], &[("index.html", html.as_bytes())])).page_count(), 3);
@@ -991,7 +991,7 @@ mod tests {
         let from = format!(r#"[{{"url":"{at}/named","extraHttpHeaders":{{"Authorization":"Bearer x"}}}},{{"url":"{at}/files/b.txt?q"}},{{"url":"{at}/plain","filename":"../a.txt"}}]"#);
         let r = post(&s, office, &[("downloadFrom", &from), ("stages", r#"[{"op":"merge"}]"#)], &[]);
         let d = pdf(&r);
-        let all: Vec<String> = (0..d.page_count()).map(|i| crate::text::extract_text(&d.page(i).unwrap()).trim().to_string()).collect();
+        let all: Vec<String> = (0..d.page_count()).map(|i| mucraft::text::extract_text(&d.page(i).unwrap()).trim().to_string()).collect();
         assert_eq!(all, ["a <b> c", "by its path", "from a site"]);
         assert_eq!(got.lock().unwrap().iter().find(|q| q.path == "/named").unwrap().header("Authorization"), Some("Bearer x"));
         for (from, status, want) in [
@@ -1017,6 +1017,28 @@ mod tests {
         if r.body.starts_with(b"%PDF") { "a PDF file".into() } else { text(r) }
     }
 
+    /// A PDF file of pages that are 100, 101, 102... wide, each with a text, a
+    /// bookmark and a form field.
+    fn sample(pages: usize) -> Vec<u8> {
+        let mut s = String::from("%PDF-1.7\n");
+        let mut put = |n: usize, o: String| s += &format!("{n} 0 obj\n{o}\nendobj\n");
+        let refs = |from: usize| (0..pages).map(|i| format!("{} 0 R", from + i)).collect::<Vec<_>>().join(" ");
+        put(1, format!("<< /Type /Catalog /Pages 2 0 R /Outlines 3 0 R /AcroForm << /Fields [{}] >> >>", refs(300)));
+        put(2, format!("<< /Type /Pages /Kids [{}] /Count {pages} >>", refs(100)));
+        put(3, format!("<< /First 200 0 R /Last {} 0 R /Count {pages} >>", 199 + pages));
+        put(4, "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".into());
+        for i in 0..pages {
+            put(100 + i, format!("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {} 200] /Resources << /Font << /F 4 0 R >> >> /Contents {} 0 R /Annots [{} 0 R] >>", 100 + i, 400 + i, 300 + i));
+            let link = |j: usize, k: &str| if j < pages && j != i { format!("/{k} {} 0 R", 200 + j) } else { String::new() };
+            put(200 + i, format!("<< /Title (Page {i}) /Parent 3 0 R /Dest [{} 0 R /Fit] {} {} >>", 100 + i, link(i.wrapping_sub(1), "Prev"), link(i + 1, "Next")));
+            put(300 + i, format!("<< /Type /Annot /Subtype /Widget /FT /Tx /T (field{i}) /V (v{i}) /Rect [10 10 60 30] /P {} 0 R >>", 100 + i));
+            let c = format!("BT /F 12 Tf 10 100 Td (page {i}) Tj ET");
+            put(400 + i, format!("<< /Length {} >>\nstream\n{c}\nendstream", c.len()));
+        }
+        s += "trailer << /Root 1 0 R /Size 500 >>\n";
+        s.into_bytes()
+    }
+
     fn ops_title(d: &Document) -> String {
         d.info_string("Title").unwrap_or_default()
     }
@@ -1024,7 +1046,7 @@ mod tests {
     #[test]
     fn files_and_documents() {
         let s = server(&[]);
-        let data = crate::ops::tests::sample(3, "");
+        let data = sample(3);
         let one = post(&s, "/forms/pdf/select", &[("pages", "2,1")], &[("b.pdf", &data)]);
         assert_eq!(pdf(&one).page_count(), 2);
         let head = |r: &Response, n: &str| r.headers.iter().find(|h| h.0 == n).map(|h| h.1.clone()).unwrap_or_default();
@@ -1032,7 +1054,7 @@ mod tests {
         let r = post(&s, "/forms/pdf/pipe", &[("stages", r#"[{"op":"split","every":2}]"#)], &[("b.pdf", &data)]);
         assert!(r.body.starts_with(b"PK") && head(&r, "Content-Type") == "application/zip");
         // Several files, in the order of their names; one in a ZIP file.
-        let mut z = crate::formats::zip::ZipWriter::new();
+        let mut z = mucraft::formats::zip::ZipWriter::new();
         z.add("dir/2.pdf", &one.body, true);
         let zip = z.finish();
         assert_eq!(pdf(&post(&s, "/forms/pdf/merge", &[], &[("10.pdf", &data), ("a.zip", &zip)])).page_count(), 5);
@@ -1056,7 +1078,7 @@ mod tests {
         let r = post(&s, office, &[("magnification", "zoom"), ("zoom", "50"), ("nativeWatermarkText", "WM"), ("addOriginalDocumentAsStream", "true")], &[("t.txt", b"hello")]);
         let d = pdf(&r);
         assert!(head(&r, "Content-Disposition").contains("t.txt.pdf") && d.catalog().contains(b"OpenAction"));
-        assert!(crate::text::extract_text(&d.page(0).unwrap()).contains("WM") && crate::pdf::files::list(&d).len() == 1);
+        assert!(mucraft::text::extract_text(&d.page(0).unwrap()).contains("WM") && mucraft::pdf::files::list(&d).len() == 1);
         assert_eq!(pdf(&post(&s, office, &[("stages", r#"[{"op":"merge"}]"#), ("paperSize", "A5")], &[("a.txt", b"1"), ("b.csv", b"1,2"), ("c.bin", b"")])).page_count(), 2);
         assert_eq!(post(&s, office, &[], &[("c.bin", b"1")]).status, 400);
         let _ = File::new("", *b"");
@@ -1072,7 +1094,7 @@ mod tests {
         let mut c = TcpStream::connect(at).unwrap();
         // Two requests on one connection, the second one in chunks.
         c.write_all(b"GET /version HTTP/1.1\r\nHost: x\r\n\r\n").unwrap();
-        let body = form(&[], &[("a.pdf", &crate::ops::tests::sample(1, ""))]);
+        let body = form(&[], &[("a.pdf", &sample(1))]);
         c.write_all(format!("POST /forms/pdf/info HTTP/1.1\r\nContent-Type: multipart/form-data; boundary=X\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n{:x}\r\n", body.len()).as_bytes()).unwrap();
         c.write_all(&body).unwrap();
         c.write_all(b"\r\n0\r\n\r\n").unwrap();

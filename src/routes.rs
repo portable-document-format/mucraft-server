@@ -4,9 +4,9 @@ use super::form::{field, invalid, Field, Form, Kind};
 use super::http::{Request, Response};
 use super::web::From;
 use super::{load, office, openapi, send, web, Fail, Server};
-use crate::ops::{self, File, Stage};
-use crate::pdf::document::Document;
-use crate::util::json::Json;
+use mucraft::ops::{self, File, Stage};
+use mucraft::pdf::document::Document;
+use mucraft::util::json::Json;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -160,7 +160,7 @@ fn post(s: &Arc<Server>, q: Request, path: &str, trace: &str, until: Instant) ->
     let work = move || {
         let mut form = Form::parse(&kind, &q.body).map_err(|e| Fail(400, format!("Invalid form data: {e}")))?;
         drop(q);
-        crate::util::net::set_rules(load::rules(&me.config, "pdf"));
+        mucraft::util::net::set_rules(load::rules(&me.config, "pdf"));
         load::download(&me, &mut form, until)?;
         form.sort();
         match to {
@@ -233,7 +233,7 @@ fn has_files(form: &Form) -> Result<(), Fail> {
 
 /// What a stage says, as a sentence.
 fn failed(e: String) -> Fail {
-    if e.contains(crate::util::net::DENIED) {
+    if e.contains(mucraft::util::net::DENIED) {
         return Fail(403, load::FORBIDDEN.into());
     }
     let mut c = e.chars();
@@ -348,7 +348,7 @@ pub fn deliver(files: Vec<File>, name: Option<String>) -> Response {
         let end = n.rfind('.').map_or("", |i| &n[i..]).to_string();
         (media_type(&n), name.map_or(n, |o| safe(&o) + &end), f.data.to_vec())
     } else {
-        let mut zip = crate::formats::zip::ZipWriter::new();
+        let mut zip = mucraft::formats::zip::ZipWriter::new();
         let mut had: Vec<String> = Vec::new();
         for f in &files {
             let n = own(f);
@@ -385,7 +385,7 @@ mod tests {
         assert_eq!(head(&one("con.pdf", None), "Content-Disposition"), "attachment; filename=\"_con.pdf\"");
         let r = deliver(vec![File::new("a.pdf", *b"1"), File::new("A.pdf", *b"2"), File::new("b.txt", *b"3")], Some("all".into()));
         assert!(head(&r, "Content-Disposition").contains("all.zip"));
-        let z = crate::formats::zip::Zip::open(r.body.into()).unwrap();
+        let z = mucraft::formats::zip::Zip::open(r.body.into()).unwrap();
         assert_eq!(z.entries.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(), ["a.pdf", "A (2).pdf", "b.txt"]);
     }
 }

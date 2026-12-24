@@ -1,9 +1,9 @@
 //! Forms with files: `multipart/form-data` (RFC 7578), and the values of
 //! their fields.
 
-use crate::formats::zip::Zip;
-use crate::ops::{length, truth, File};
-use crate::util::json::Json;
+use mucraft::formats::zip::Zip;
+use mucraft::ops::{length, truth, File};
+use mucraft::util::json::Json;
 
 /// What a field takes.
 #[derive(Clone, Copy, Debug, PartialEq)]

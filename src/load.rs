@@ -3,14 +3,14 @@
 
 use super::form::{base, invalid, parameter, Form};
 use super::{late, size, Config, Fail, Server};
-use crate::formats::web::resolve;
-use crate::formats::web::script::{Ask, Reply};
-use crate::formats::xml::Element;
-use crate::js::regex::Regex;
-use crate::ops::File;
-use crate::util::codepage;
-use crate::util::json::Json;
-use crate::util::net::{Answer, Cookie, Header, Loader, Rules, Trouble, Url};
+use mucraft::formats::web::resolve;
+use mucraft::formats::web::script::{Ask, Reply};
+use mucraft::formats::xml::Element;
+use mucraft::js::regex::Regex;
+use mucraft::ops::File;
+use mucraft::util::codepage;
+use mucraft::util::json::Json;
+use mucraft::util::net::{Answer, Cookie, Header, Loader, Rules, Trouble, Url};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -187,7 +187,7 @@ impl<'a> Files<'a> {
             }
             k if k.contains("html") || k.contains("xml") || k.is_empty() => as_utf8(a),
             k if k.starts_with("text/") || k.ends_with("json") || k.ends_with("javascript") => {
-                let text = crate::formats::html::decode(&as_utf8(a));
+                let text = mucraft::formats::html::decode(&as_utf8(a));
                 format!("\u{FEFF}<!doctype html><pre style='white-space: pre-wrap; overflow-wrap: break-word'>{}", word(text.trim_start_matches('\u{FEFF}'))).into_bytes()
             }
             k => return Err(Fail(400, format!("The page at '{url}' could not be loaded: it is no web page but {k}"))),
@@ -215,7 +215,7 @@ impl<'a> Files<'a> {
             e.elements().for_each(|c| walk(c, add));
         }
         let mut names: Vec<String> = Vec::new();
-        let base = crate::formats::web::base_of(html, path);
+        let base = mucraft::formats::web::base_of(html, path);
         walk(html, &mut |h| {
             let n = resolve(&base, h);
             if !names.contains(&n) {

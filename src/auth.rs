@@ -4,14 +4,14 @@
 use super::http::Request;
 use super::load::{address, FORBIDDEN};
 use super::{Config, Fail, Server};
-use crate::crypt::bigint::BigUint;
-use crate::crypt::ec::{p256, p384, p521};
-use crate::crypt::hash::HashAlg;
-use crate::crypt::rsa::{digest_info_prefix, verify_pkcs1, verify_pss};
-use crate::crypt::x509::{self, PublicKey};
-use crate::util::base64_decode;
-use crate::util::json::Json;
-use crate::util::net::{Loader, Trouble, Url};
+use mucraft::crypt::bigint::BigUint;
+use mucraft::crypt::ec::{p256, p384, p521};
+use mucraft::crypt::hash::HashAlg;
+use mucraft::crypt::rsa::{digest_info_prefix, verify_pkcs1, verify_pss};
+use mucraft::crypt::x509::{self, PublicKey};
+use mucraft::util::base64_decode;
+use mucraft::util::json::Json;
+use mucraft::util::net::{Loader, Trouble, Url};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -262,7 +262,7 @@ impl<'a> Token<'a> {
 /// not for keys of this kind.
 fn verify(alg: &str, key: &PublicKey, text: &[u8], mark: &[u8]) -> bool {
     if alg == "EdDSA" {
-        return matches!(key, PublicKey::Ed25519(k) if crate::crypt::ed25519::verify(k, text, mark));
+        return matches!(key, PublicKey::Ed25519(k) if mucraft::crypt::ed25519::verify(k, text, mark));
     }
     let hash = match alg.get(2..) {
         Some("256") => HashAlg::Sha256,
@@ -289,9 +289,9 @@ fn verify(alg: &str, key: &PublicKey, text: &[u8], mark: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::crypt::hash::hmac;
-    use crate::serve::http::Response;
-    use crate::util::base64_encode;
+    use mucraft::crypt::hash::hmac;
+    use crate::http::Response;
+    use mucraft::util::base64_encode;
     use std::io::{BufReader, Read, Write};
     use std::net::{TcpListener, TcpStream};
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -392,7 +392,7 @@ mod tests {
         let (me, count) = (site.clone(), asked.clone());
         std::thread::spawn(move || {
             for c in l.incoming().flatten() {
-                let q = crate::serve::http::read(&mut BufReader::new(&c), 1000, &mut |_, _| Ok(true)).unwrap();
+                let q = crate::http::read(&mut BufReader::new(&c), 1000, &mut |_, _| Ok(true)).unwrap();
                 let body = match q.path.as_str() {
                     "/tenant/.well-known/openid-configuration" => format!(r#"{{"issuer":"{me}","jwks_uri":"{me}keys"}}"#),
                     "/tenant/keys" => format!(r#"{{"keys":[{{"kty":"oct","k":"AA"}},{}]}}"#, if count.fetch_add(1, Ordering::SeqCst) == 0 { public(7, "one") } else { public(8, "two") }),

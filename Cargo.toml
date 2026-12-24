@@ -1,0 +1,17 @@
+[package]
+name = "mucraft-server"
+description = "Documents to PDF over HTTP, with the routes of Gotenberg"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+authors = ["MuCraft contributors"]
+repository = "https://github.com/portable-document-format/mucraft-server"
+
+[dependencies]
+mucraft = { git = "https://github.com/portable-document-format/MuCraft" }
+mucraft-alloc = { git = "https://github.com/portable-document-format/MuCraft" }
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
