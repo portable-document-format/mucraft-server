@@ -14,6 +14,7 @@ mod web;
 use crate::js::regex::Regex;
 use crate::util::json::Json;
 use crate::util::net::Cache;
+use crate::util::stop;
 use http::{Bad, Request, Response};
 use std::collections::BTreeMap;
 use std::io::{BufReader, Write};
@@ -374,20 +375,26 @@ impl Server {
     }
 
     /// Runs some work with a place at a gate, for as long as a request may
-    /// take. What takes longer goes on, and keeps its place, but nobody
-    /// waits for it.
+    /// take. What takes longer is told to end, and keeps its place until it
+    /// does, but nobody waits for it.
     pub(crate) fn work(self: &Arc<Self>, gate: &Arc<Gate>, until: Instant, f: impl FnOnce() -> Result<Response, Fail> + Send + 'static) -> Result<Response, Fail> {
         let place = gate.enter(until)?;
         let (tell, told) = std::sync::mpsc::channel();
+        let flag = stop::Flag::default();
+        let mine = flag.clone();
         let made = std::thread::Builder::new().name("request".into()).stack_size(64 << 20).spawn(move || {
-            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).unwrap_or_else(|_| Err(Fail(500, "Something failed that should not".into())));
+            let work = || stop::watched(&mine, f).unwrap_or_else(|_| Err(late()));
+            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work)).unwrap_or_else(|_| Err(Fail(500, "Something failed that should not".into())));
             drop(place);
             let _ = tell.send(r);
         });
         if made.is_err() {
             return Err(Fail(503, "There is no room for another request. Retry shortly".into()));
         }
-        told.recv_timeout(until.saturating_duration_since(Instant::now())).unwrap_or_else(|_| Err(late()))
+        told.recv_timeout(until.saturating_duration_since(Instant::now())).unwrap_or_else(|_| {
+            flag.store(true, Ordering::Relaxed);
+            Err(late())
+        })
     }
 
     /// Answers a request.
@@ -1084,6 +1091,12 @@ mod tests {
         assert_eq!(waits.join().unwrap(), 503);
         drop(place);
         assert_eq!(post(&s, "/forms/pdf/info", &[], &[]).status, 400);
+        // Work that takes too long ends, and its place is free again.
+        let late = s.work(&s.pdf, Instant::now() + Duration::from_millis(50), || loop {
+            stop::check();
+        });
+        assert_eq!(late.err().unwrap().0, 503);
+        drop(s.pdf.enter(Instant::now() + Duration::from_secs(20)).unwrap());
         s.end();
         running.join().unwrap().unwrap();
         assert!(TcpStream::connect(at).is_err());
