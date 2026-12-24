@@ -165,25 +165,25 @@ fn post(s: &Arc<Server>, q: Request, path: &str, trace: &str, until: Instant) ->
         form.sort();
         match to {
             To::Web { from, picture: false } => {
-                form.check(&[own(from), COMMON, STAGES, web::PAGE, web::PRINT])?;
+                known(&me, &form, &[own(from), COMMON, STAGES, web::PAGE, web::PRINT])?;
                 let list = stages(&me, &form)?;
                 let pdf = web::print(&me, &form, from, until)?;
                 finish(list, vec![File::new(format!("{}.pdf", super::uuid()), pdf)], &form, name)
             }
             To::Web { from, picture: true } => {
-                form.check(&[own(from), COMMON, web::PAGE, web::PICTURE])?;
+                known(&me, &form, &[own(from), COMMON, web::PAGE, web::PICTURE])?;
                 let (data, end) = web::picture(&me, &form, from, until)?;
                 Ok(deliver(vec![File::new(format!("{}.{end}", super::uuid()), data)], name))
             }
             To::Office => {
-                form.check(&[COMMON, STAGES, office::FIELDS])?;
+                known(&me, &form, &[COMMON, STAGES, office::FIELDS])?;
                 let list = stages(&me, &form)?;
                 let used = assets(&list);
                 let made = office::convert(&me, &form, &used)?;
                 finish(list, made, &form, name)
             }
             To::Pipe => {
-                form.check(&[COMMON, STAGES])?;
+                known(&me, &form, &[COMMON, STAGES])?;
                 let list = stages(&me, &form)?;
                 if list.is_empty() {
                     return Err(Fail(400, "Invalid form data: form field 'stages' is required".into()));
@@ -194,7 +194,10 @@ fn post(s: &Arc<Server>, q: Request, path: &str, trace: &str, until: Instant) ->
             To::Op(op) => {
                 let mut stage = Stage::new(op.name);
                 for (k, v) in &form.fields {
-                    let o = op.option(k).ok_or_else(|| Fail(400, format!("Invalid form data: form field '{k}' is unknown to this route")))?;
+                    let Some(o) = op.option(k) else {
+                        strange(&me, k)?;
+                        continue;
+                    };
                     if !v.is_empty() {
                         stage.options.set(o.name, op.read(k, v).map_err(|e| Fail(400, format!("Invalid form data: {e}")))?);
                     }
@@ -205,7 +208,7 @@ fn post(s: &Arc<Server>, q: Request, path: &str, trace: &str, until: Instant) ->
                 Ok(deliver(ops::run(&list, &form.files).map_err(failed)?, name))
             }
             To::Read(what) => {
-                form.check(&[COMMON, READ, if what == "form" { READ_FORM } else { &[] }])?;
+                known(&me, &form, &[COMMON, READ, if what == "form" { READ_FORM } else { &[] }])?;
                 has_files(&form)?;
                 tell(what, &form)
             }
@@ -235,6 +238,21 @@ fn failed(e: String) -> Fail {
     }
     let mut c = e.chars();
     Fail(400, c.next().map(|f| f.to_uppercase().collect::<String>() + c.as_str()).unwrap_or_default())
+}
+
+/// Checks the fields of a form against those of its route.
+fn known(s: &Server, form: &Form, fields: &[&[Field]]) -> Result<(), Fail> {
+    form.check(fields)?.into_iter().try_for_each(|k| strange(s, k))
+}
+
+/// A field that the route does not know is passed over, or refused where the
+/// server is to be strict.
+fn strange(s: &Server, name: &str) -> Result<(), Fail> {
+    if s.config.on("api-strict-fields") {
+        return Err(Fail(400, format!("Invalid form data: form field '{name}' is unknown to this route")));
+    }
+    s.log("warn", "a form field is unknown to the route and does nothing", &[("field", format!("{name:.100?}").into())]);
+    Ok(())
 }
 
 /// The stages of a form, which may be none.

@@ -29,6 +29,7 @@ pub const FLAGS: &[(&str, &str, &str)] = &[
     ("api-root-path", "/", "what all routes start with"),
     ("api-timeout", "30s", "how long a request may take"),
     ("api-body-limit", "", "how large a request may be, as 100MB (without a limit 2GB)"),
+    ("api-strict-fields", "false", "answer 400 to a form field that the route does not know, as Gotenberg 9 does, instead of a warning in the log"),
     ("api-correlation-id-header", "Gotenberg-Trace", "the header that names a request"),
     ("api-enable-debug-route", "false", "answer /debug"),
     ("api-enable-basic-auth", "false", "only for those who give the name and the word in GOTENBERG_API_BASIC_AUTH_USERNAME and _PASSWORD"),
@@ -707,10 +708,14 @@ mod tests {
         assert_eq!((d.page_count(), d.page(0).unwrap().size(), d.catalog().contains(b"Outlines")), (1, (595.92, 420.0), true));
         let css = [("index.html", &b"<style>@page{size:A4}</style>x"[..])];
         assert_eq!(pdf(&post(&s, html, &[("preferCssPageSize", "true")], &css)).page(0).unwrap().size(), (594.96, 841.92));
-        for (k, v, want) in [("paperSize", "A9", "form field 'paperSize' is invalid (got 'A9', want A0"), ("landscape", "foo", "(got 'foo', want true or false)"), ("scale", "3", "0.1 to 2"), ("nativePages", "9", "past the last page"), ("nope", "1", "'nope' is unknown"), ("stages", "[{\"op\":\"x\"}]", "form field 'stages' is invalid: stage 0"), ("waitForExpression", "a b", "form field 'waitForExpression' is invalid (got 'a b': SyntaxError"), ("failOnConsoleMessageTypes", "[\"x\"]", "a JSON list of log")] {
+        for (k, v, want) in [("paperSize", "A9", "form field 'paperSize' is invalid (got 'A9', want A0"), ("landscape", "foo", "(got 'foo', want true or false)"), ("scale", "3", "0.1 to 2"), ("nativePages", "9", "past the last page"), ("merge", "true", "'merge' is unknown to this route; Gotenberg 9 moved it"), ("stages", "[{\"op\":\"x\"}]", "form field 'stages' is invalid: stage 0"), ("waitForExpression", "a b", "form field 'waitForExpression' is invalid (got 'a b': SyntaxError"), ("failOnConsoleMessageTypes", "[\"x\"]", "a JSON list of log")] {
             let r = post(&s, html, &[(k, v)], files);
             assert!(r.status == 400 && text(&r).contains(want), "{k}: {} {}", r.status, text(&r));
         }
+        // A field that nobody knows does nothing, unless the server is strict.
+        assert_eq!(post(&s, html, &[("nope", "1")], files).status, 200);
+        let r = post(&server(&["--api-strict-fields"]), html, &[("nope", "1")], files);
+        assert!(r.status == 400 && text(&r).contains("'nope' is unknown to this route"));
         assert_eq!(post(&s, html, &[("failOnResourceLoadingFailed", "true")], &files[..1]).status, 409);
         assert_eq!(post(&s, html, &[("waitForSelector", "#never")], files).status, 503);
         assert_eq!(post(&s, html, &[], &files[1..]).status, 400);
@@ -1031,7 +1036,7 @@ mod tests {
         for (path, fields, status, want) in [
             ("/forms/pdf/rotate", &[("angle", "x")][..], 400, "angle"),
             ("/forms/pdf/rotate", &[("angle", "45")], 400, "Stage 'rotate' failed on 'b.pdf': \"angle\" must be a multiple of 90"),
-            ("/forms/pdf/rotate", &[("angel", "90")], 400, "'angel' is unknown"),
+            ("/forms/pdf/rotate", &[("angel", "90")], 400, "angle"),
             ("/forms/pdf/nope", &[], 404, "does not exist"),
             ("/forms/pdf/pipe", &[], 400, "'stages' is required"),
         ] {

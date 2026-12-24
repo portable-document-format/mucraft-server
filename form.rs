@@ -185,15 +185,21 @@ impl Form {
         self.files.iter().find(|f| f.name == name)
     }
 
-    /// Whether the fields are among these, and of their kinds.
-    pub fn check(&self, known: &[&[Field]]) -> Result<(), String> {
+    /// Whether the fields are of their kinds. Returns those that are not
+    /// among these.
+    pub fn check(&self, known: &[&[Field]]) -> Result<Vec<&str>, String> {
+        let mut strange = Vec::new();
         for (k, v) in &self.fields {
             let Some(f) = known.iter().flat_map(|k| k.iter()).find(|f| f.name == k) else {
                 let moved = match k.as_str() {
                     "merge" | "split" | "flatten" | "splitMode" | "splitSpan" | "splitUnify" => "; Gotenberg 9 moved it to a stage: use 'stages'",
                     "preferCssPageSize" | "nativePageRanges" | "generateDocumentOutline" | "generateTaggedPdf" | "metadata" | "pdfa" | "pdfua" => "; Gotenberg 9 has another name or a stage for it",
-                    _ => "",
+                    _ => {
+                        strange.push(k.as_str());
+                        continue;
+                    }
                 };
+                // Without them the file would not be what was asked for.
                 return Err(format!("Invalid form data: form field '{k}' is unknown to this route{moved}"));
             };
             if v.is_empty() {
@@ -213,7 +219,7 @@ impl Form {
                 return Err(invalid(k, v, want));
             }
         }
-        Ok(())
+        Ok(strange)
     }
 
     pub fn text(&self, name: &str) -> Option<&str> {
@@ -323,7 +329,8 @@ mod tests {
         for (k, v) in [("n", "x"), ("f", "yes"), ("l", "-1"), ("t", "5"), ("t", "s")] {
             assert!(form(k, v).check(&[&fields]).unwrap_err().contains(&format!("'{k}' is invalid (got '{v}'")), "{k} {v}");
         }
-        assert!(form("z", "").check(&[&fields]).unwrap_err().contains("unknown"));
+        assert_eq!(form("z", "").check(&[&fields]), Ok(vec!["z"]));
+        assert!(form("merge", "true").check(&[&fields]).unwrap_err().contains("unknown to this route; Gotenberg 9 moved it"));
         assert_eq!((form("l", "1").length("l"), form("t", "1.5s").text("t").and_then(time)), (Some(72.0), Some(1.5)));
         let mut v = vec!["10.pdf", "9b.pdf", "a", "2.pdf", "9.pdf", "A", "a1", "02.pdf"];
         v.sort_by(|a, b| order(a, b));
