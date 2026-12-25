@@ -1,6 +1,15 @@
 # MuCraft server
 
-Documents to PDF over HTTP: web pages, Markdown, Word, Excel, PowerPoint and all others that [MuCraft](https://github.com/portable-document-format/MuCraft) opens, and operations on PDF files. One program without a browser or an office program behind it, under the MIT licence.
+MuCraft reads, draws, changes, signs and converts documents (PDF, Word, Excel, PowerPoint, OpenDocument, iWork, HTML, Markdown, EPUB, PostScript, CorelDRAW, Visio, images and many others) in place of MuPDF and Gotenberg: what `mutool` and PyMuPDF do with documents, and what Gotenberg answers over HTTP, faster than both ([numbers](https://github.com/portable-document-format/MuCraft/blob/main/docs/performance.md)). It is written in Rust with nothing but `std`, under the MIT licence, and clean-room: from the public specifications, with no code of MuPDF read or ported.
+
+| Part | What it is |
+|---|---|
+| [MuCraft](https://github.com/portable-document-format/MuCraft) | the library, for Rust and C, and the program `mucraft`, which does what `mutool` does |
+| [mucraft-server](https://github.com/portable-document-format/mucraft-server) | the routes of Gotenberg and the operations of MuPDF's tools over HTTP; the image `nbkabdulaxadov/mucraft-server` |
+| [mucraft-python](https://github.com/portable-document-format/mucraft-python) | for Python, with the names of PyMuPDF: `pip install mucraft` |
+| [mucraft-csharp](https://github.com/portable-document-format/mucraft-csharp) | for .NET: `dotnet add package MuCraft` |
+
+This is the server: one program without a browser or an office program behind it. It answers the routes of Gotenberg 8 and 9, so that what talks to Gotenberg talks to it, and does to PDF files all that MuPDF's tools do ([operations](#operations)).
 
 ```sh
 docker run --rm -p 3000:3000 nbkabdulaxadov/mucraft-server
@@ -40,11 +49,57 @@ Its fonts are Liberation, Carlito and Caladea, which have the widths of Arial, T
 | `/forms/chromium/screenshot/html`, `…/markdown`, `…/url` | the same as PNG, JPEG or WebP |
 | `/forms/libreoffice/convert` | each document as PDF: office files and all others that MuCraft opens |
 | `/forms/pdf/pipe` | PDF files after the operations in `stages` |
-| `/forms/pdf/{op}` | the same with one operation, its options as fields |
+| `/forms/pdf/{op}` | the same with one [operation](#operations), its options as fields |
 | `/forms/pdf/info`, `metadata`, `bookmarks`, `attachments`, `form`, `pages`, `signatures` | JSON about each file |
 | `/`, `/health`, `/version`, `/debug`, `/metrics`, `/openapi.yaml` | about the server; `/openapi.yaml` has every route with every field |
 
 One file is answered as it is, more of them in a ZIP file. Files are taken in the order of their names, `2.pdf` before `10.pdf`. ZIP files under `archives` are unpacked. `stages` works after a conversion too.
+
+## Operations
+
+`/forms/pdf/{op}` does one of these to each file, with its options as fields; `/forms/pdf/pipe` and the field `stages` of the other routes do several in turn. `GET /openapi.yaml` has all their options.
+
+| Operation | What it does | As MuPDF's |
+|---|---|---|
+| `merge` | appends files into one | `mutool merge` |
+| `split` | cuts a file into several |  |
+| `select` | keeps pages, in the order given | `mutool merge` |
+| `delete` | takes pages out |  |
+| `insert` | puts pages of another file in |  |
+| `rotate` | sets how pages are turned |  |
+| `crop` | cuts the edges of pages off |  |
+| `stamp-text` | draws a line of text over pages |  |
+| `stamp-image` | draws an image over pages |  |
+| `stamp-pdf` | draws a page of another file over pages |  |
+| `compose` | draws pages on new ones: several on a sheet, labels |  |
+| `set-metadata` | writes title, author, dates and the like |  |
+| `clear-metadata` | takes title, author, dates and the like away for good |  |
+| `set-bookmarks` | replaces the bookmarks |  |
+| `attach` | puts a file into a document |  |
+| `detach` | takes an attached file out |  |
+| `extract-attachments` | writes the attached files |  |
+| `encrypt` | protects a file with passwords | `mutool clean -E` |
+| `decrypt` | ends the encryption of a file | `mutool clean -p` |
+| `optimize` | makes a file smaller | `mutool clean -gggg -z` |
+| `convert-colors` | all colours in one colour space | `mutool recolor` |
+| `flatten-transparency` | replaces what is transparent by images |  |
+| `render` | draws pages as images | `mutool draw` |
+| `flatten-form` | draws the fields of a form into the pages | `mutool bake` |
+| `add-field` | adds fields to a form |  |
+| `annotate` | adds text, shapes, drawings and stamps |  |
+| `set-form` | fills the fields of a form |  |
+| `redact` | takes what is under rectangles out of the file |  |
+| `extract-text` | writes the text of pages | `mutool draw -F txt` |
+| `sign` | signs a file with a certificate | `mutool sign -s` |
+| `timestamp` | adds a time stamp for the whole document |  |
+| `extract-images` | writes the images of the pages as files of their own | `mutool extract` |
+| `extract-fonts` | writes the fonts that the file has in it as files of their own | `mutool extract` |
+| `poster` | cuts each page into pieces that are pages of their own, to be printed and put together | `mutool poster` |
+| `verify` | checks the signatures: a JSON file of what each says and whether it holds | `mutool sign -v` |
+| `ltv` | adds what checks the signatures later on: the certificates and their revocation answers |  |
+| `show` | the objects of the file as text, as mutool show has them | `mutool show` |
+
+`/forms/pdf/info`, `pages` (as `mutool pages`), `signatures` (as `mutool sign -v`), `metadata`, `bookmarks`, `attachments` and `form` answer JSON about each file.
 
 ## Who may ask
 
