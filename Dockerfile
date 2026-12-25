@@ -7,13 +7,15 @@
 # There is no C in it, so the compiler of this computer does for the others.
 FROM --platform=$BUILDPLATFORM rust:1-alpine AS program
 ARG TARGETARCH
+# How many programs the compiler runs at once (as many as there are cores when empty).
+ARG JOBS=""
 RUN apk add --no-cache musl-dev
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY src src
 RUN case "$TARGETARCH" in arm64) cpu=aarch64 ;; *) cpu=x86_64 ;; esac \
     && target=$cpu-unknown-linux-musl && rustup target add $target \
-    && RUSTFLAGS="-C linker=rust-lld -C link-self-contained=yes" cargo build --release --locked --target $target \
+    && RUSTFLAGS="-C linker=rust-lld -C link-self-contained=yes" cargo build --release --locked --target $target ${JOBS:+-j $JOBS} \
     && cp target/$target/release/mucraft-server /mucraft-server
 
 FROM --platform=$BUILDPLATFORM debian:stable-slim AS files
