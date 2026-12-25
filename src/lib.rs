@@ -1062,6 +1062,14 @@ mod tests {
         assert_eq!(text(&r), r#"{"2.pdf":{"pages":2,"version":"1.7","encrypted":false,"tagged":false,"linearized":false,"formFields":true,"signed":false},"b.pdf":{"pages":3,"version":"1.7","encrypted":false,"tagged":false,"linearized":false,"formFields":true,"signed":false}}"#);
         assert_eq!(text(&post(&s, "/forms/pdf/form", &[("pages", "2")], &[("b.pdf", &data)])), r#"{"b.pdf":[{"name":"field1","type":"text","value":"v1","pages":[2]}]}"#);
         assert!(text(&post(&s, "/forms/pdf/bookmarks", &[], &[("b.pdf", &data)])).contains(r#"{"title":"Page 2","pageNumber":3}"#));
+        // What MuPDF's tools do.
+        assert!(text(&post(&s, "/forms/pdf/pages", &[], &[("b.pdf", &data)])).starts_with(r#"{"b.pdf":[{"page":1,"#));
+        assert_eq!(text(&post(&s, "/forms/pdf/signatures", &[], &[("b.pdf", &data)])), r#"{"b.pdf":[]}"#);
+        let shown = post(&s, "/forms/pdf/show", &[("what", "trailer")], &[("b.pdf", &data)]);
+        assert!(shown.status == 200 && text(&shown).contains("/Root"), "{}", text(&shown));
+        assert_eq!(pdf(&post(&s, "/forms/pdf/poster", &[("across", "2"), ("down", "1")], &[("b.pdf", &data)])).page_count(), 6);
+        let svg = post(&s, "/forms/pdf/render", &[("format", "svg"), ("pages", "1")], &[("b.pdf", &data)]);
+        assert!(svg.status == 200 && text(&svg).contains("<svg"), "{}", head(&svg, "Content-Type"));
         for (path, fields, status, want) in [
             ("/forms/pdf/rotate", &[("angle", "x")][..], 400, "angle"),
             ("/forms/pdf/rotate", &[("angle", "45")], 400, "Stage 'rotate' failed on 'b.pdf': \"angle\" must be a multiple of 90"),

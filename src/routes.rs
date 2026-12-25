@@ -24,12 +24,14 @@ pub const READ: &[Field] = &[field("password", Kind::Text, "opens encrypted file
 pub const READ_FORM: &[Field] = &[field("pages", Kind::Text, "the fields on these pages only")];
 
 /// What the routes that read tell.
-pub const READERS: [(&str, &str); 5] = [
+pub const READERS: [(&str, &str); 7] = [
     ("info", "pages, version, and whether a file is encrypted, tagged, linearized, signed or has fields"),
     ("metadata", "title, author and dates"),
     ("bookmarks", "the bookmarks"),
     ("attachments", "the attached files"),
     ("form", "the fields of the form, with the values that each takes"),
+    ("pages", "the size, boxes and turn of each page"),
+    ("signatures", "the signatures, what each says and whether it holds"),
 ];
 
 /// Where the pages of the routes for them come from.
@@ -308,6 +310,8 @@ fn tell(what: &str, form: &Form) -> Answer {
             "metadata" => ops::read::metadata(&d),
             "bookmarks" => ops::read::bookmarks(&d),
             "attachments" => ops::read::attachments(&d),
+            "pages" => ops::tools::pages(&d),
+            "signatures" => ops::tools::signatures(&d),
             _ => {
                 let only = form.text("pages").map(|p| ops::select::pages(p, d.page_count())).transpose().map_err(|e| Fail(400, invalid("pages", form.text("pages").unwrap_or(""), &e)))?;
                 ops::read::form(&d, only.as_deref())

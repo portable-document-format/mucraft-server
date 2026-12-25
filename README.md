@@ -41,7 +41,7 @@ Its fonts are Liberation, Carlito and Caladea, which have the widths of Arial, T
 | `/forms/libreoffice/convert` | each document as PDF: office files and all others that MuCraft opens |
 | `/forms/pdf/pipe` | PDF files after the operations in `stages` |
 | `/forms/pdf/{op}` | the same with one operation, its options as fields |
-| `/forms/pdf/info`, `metadata`, `bookmarks`, `attachments`, `form` | JSON about each file |
+| `/forms/pdf/info`, `metadata`, `bookmarks`, `attachments`, `form`, `pages`, `signatures` | JSON about each file |
 | `/`, `/health`, `/version`, `/debug`, `/metrics`, `/openapi.yaml` | about the server; `/openapi.yaml` has every route with every field |
 
 One file is answered as it is, more of them in a ZIP file. Files are taken in the order of their names, `2.pdf` before `10.pdf`. ZIP files under `archives` are unpacked. `stages` works after a conversion too.

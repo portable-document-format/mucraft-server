@@ -5,16 +5,16 @@ version = 4
 [[package]]
 name = "mucraft"
 version = "0.1.0"
-source = "git+https://github.com/portable-document-format/MuCraft#2841988f0d60018e357029443fae93e584e67736"
+source = "git+https://github.com/portable-document-format/MuCraft#4b685a725a9748be30fd97b75e361cf5aafa7de7"
 
 [[package]]
 name = "mucraft-alloc"
 version = "0.1.0"
-source = "git+https://github.com/portable-document-format/MuCraft#2841988f0d60018e357029443fae93e584e67736"
+source = "git+https://github.com/portable-document-format/MuCraft#4b685a725a9748be30fd97b75e361cf5aafa7de7"
 
 [[package]]
 name = "mucraft-server"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "mucraft",
  "mucraft-alloc",
